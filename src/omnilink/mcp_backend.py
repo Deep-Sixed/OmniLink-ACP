@@ -231,20 +231,20 @@ class MCPAdapter(Adapter):
 
     async def _delegated(self, request: Request) -> tuple[Transport, tuple[str, ...] | None]:
         """The transport for one ContextBridge call (4e): the caller's own delegation,
-        made for this upstream revision, naming the device the final arguments name;
+        made for this upstream revision, covering every device the final arguments name;
         its access token, refreshed if due. NotSent otherwise: nothing reaches
         ContextBridge. Also returns the delegation's devices when the call names no
         device, so its result is filtered to them (``filter_device_listing``)."""
-        from .contextbridge import DelegationError, device_of, names_no_device
+        from .contextbridge import DelegationError, device_of, device_parameters
         target = request.target
         if self.delegations is None:
             raise NotSent(ProtocolStatus("mcp", "delegation_unavailable"))
         delegation = await asyncio.to_thread(self.delegations.active, request.principal_id, target.upstream_id)
         if delegation is None or delegation.upstream_revision != target.upstream_revision:
             raise NotSent(ProtocolStatus("mcp", "delegation_unavailable"))
-        no_device = names_no_device(request.arguments, request.input_schema)
-        if not no_device:
-            device = device_of(request.arguments)
+        parameters = device_parameters(request.arguments, request.input_schema)
+        for parameter in parameters:         # a copy names two devices: each is checked
+            device = device_of(request.arguments, parameter)
             if device is None or device not in delegation.devices:
                 raise NotSent(ProtocolStatus("mcp", "device_not_delegated"))
         allow_private = private_networks(target.flags)
@@ -259,7 +259,7 @@ class MCPAdapter(Adapter):
                                 UpstreamTLS.from_flags(target.flags))
         if self.cleanup_timeout is not None:
             object.__setattr__(transport, "cleanup_timeout", self.cleanup_timeout)
-        return transport, (tuple(delegation.devices) if no_device else None)
+        return transport, (None if parameters else tuple(delegation.devices))
 
     async def _own_credential(self, request: Request) -> Transport:
         """The transport for one call to a principal-mode upstream: the caller's own
@@ -328,11 +328,11 @@ class MCPAdapter(Adapter):
         self._calls.pop(request.request_id, None)
         if result.isError:
             # The tool's own text is passed on, as its results are; the post-invoke
-            # guardrails cover both. A ContextBridge call that does not name its device
+            # guardrails cover both. A ContextBridge call that does not name its devices
             # can be answered about devices the delegation does not show (6b), so its
             # text is withheld.
-            from .contextbridge import names_device
-            shown = not delegated or names_device(request.arguments)
+            from .contextbridge import names_devices
+            shown = not delegated or names_devices(request.arguments, request.input_schema)
             return Result.failed(ProtocolStatus("mcp", "tool_error",
                                                 tool_error_text(result.content) if shown else ""))
         value: dict[str, Any] = {"content": [c.model_dump(mode="json", by_alias=True, exclude_none=True)
