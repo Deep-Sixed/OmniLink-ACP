@@ -815,7 +815,7 @@ def _link_page(outcome: dict) -> HTMLResponse:
 
 # -- the listener -------------------------------------------------------------------------------------------
 
-def build_app(runtime: Any, settings: OAuthSettings):
+def build_app(runtime: Any, settings: OAuthSettings, sessions: Any = None):
     from .management import NoStore
     provider = OmniLinkOAuth(runtime, settings)
     dashboard = settings.dashboard_client()
@@ -840,6 +840,9 @@ def build_app(runtime: Any, settings: OAuthSettings):
     from .contextbridge import CALLBACK_PATH
     server._additional_http_routes.append(Route(CALLBACK_PATH, provider.delegation_callback, methods=["GET"]))
     app = server.http_app(path="/mcp", transport="http")
+    # Stateful MCP sessions, limited per principal and ended when idle.
+    from .sessions import SessionLimits, limit_sessions
+    limit_sessions(app, sessions if sessions is not None else SessionLimits())
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.hosts)
     return NoStore(app, keep_own=frozenset({b"referrer-policy"})), app, provider
 
@@ -850,7 +853,7 @@ def bind(port: int, host: str = LOOPBACK) -> socket.socket:
 
 
 async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls: Any = None,
-                guard: Any = None) -> None:
+                guard: Any = None, sessions: Any = None) -> None:
     """Serve the OAuth listener; ``tls`` is the listeners' TLS 1.3 context (5c-2), and
     ``settings.tls`` must say the same, so every URL it issues is https. ``guard`` is
     the process's connection admission (``listeners.ConnectionGuard``)."""
@@ -860,7 +863,7 @@ async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls:
         raise ValueError("the OAuth settings and the listener disagree about TLS")
     if settings.public_host and not settings.tls:
         raise ValueError("a public host name needs TLS")
-    wrapped, app, _ = build_app(runtime, settings)
+    wrapped, app, _ = build_app(runtime, settings, sessions)
     # No access log: authorization URLs carry request IDs and PKCE challenges.
     guard = guard if guard is not None else ConnectionGuard.for_process()
     config = uvicorn.Config(wrapped, host=LOOPBACK, log_level="warning", lifespan="on", access_log=False,

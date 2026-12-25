@@ -38,7 +38,8 @@ tool error`` when there is no text to show (see ``mcp_backend``).
 (``127.0.0.1``, ``localhost`` or ``::1``, any port) and, from a browser, only pages
 on a loopback origin or its own: a page at another name that DNS rebinding points at
 this machine gets nothing, not even ``/healthz``. It runs under the process's
-connection admission (``listeners.ConnectionGuard``).
+connection admission (``listeners.ConnectionGuard``), and its MCP sessions stay
+stateful, limited per principal and ended when idle (``sessions.SessionLimits``).
 """
 from __future__ import annotations
 
@@ -565,23 +566,28 @@ ALLOWED_HOSTS: list[str] = []
 ALLOWED_ORIGINS: list[str] = []
 
 
-def http_app(gateway: FastMCP):
+def http_app(gateway: FastMCP, sessions: Any = None):
     """The data listener's application: MCP at ``/mcp`` and the A2A, REST and health
-    routes, behind FastMCP's strict Host and Origin guard."""
-    return gateway.http_app(path="/mcp", transport="http", host_origin_protection=True,
-                            allowed_hosts=ALLOWED_HOSTS, allowed_origins=ALLOWED_ORIGINS)
+    routes, behind FastMCP's strict Host and Origin guard, with stateful MCP sessions
+    limited per principal (``sessions.SessionLimits``)."""
+    from .sessions import SessionLimits, limit_sessions
+    app = gateway.http_app(path="/mcp", transport="http", host_origin_protection=True,
+                           allowed_hosts=ALLOWED_HOSTS, allowed_origins=ALLOWED_ORIGINS)
+    return limit_sessions(app, sessions if sessions is not None else SessionLimits())
 
 
 async def serve(gateway: FastMCP, port: int, *, host: str = "127.0.0.1", tls: Any = None,
-                guard: Any = None) -> None:
+                guard: Any = None, sessions: Any = None) -> None:
     """Serve the data listener on loopback until cancelled. ``tls`` is the listeners'
-    TLS 1.3 context (5c-2); ``guard`` the process's connection admission."""
+    TLS 1.3 context (5c-2); ``guard`` the process's connection admission; ``sessions``
+    the MCP session limits (default ``SessionLimits()``)."""
     import uvicorn
     import fastmcp
     from .listeners import ConnectionGuard
     from .tls import uvicorn_tls
     guard = guard if guard is not None else ConnectionGuard.for_process()
-    config = uvicorn.Config(http_app(gateway), host=host, port=port, lifespan="on", timeout_graceful_shutdown=2,
+    config = uvicorn.Config(http_app(gateway, sessions), host=host, port=port, lifespan="on",
+                            timeout_graceful_shutdown=2,
                             log_level=fastmcp.settings.log_level.lower(), **guard.options(uvicorn_tls(tls)))
     _log.info("Serving MCP on http%s://%s:%d/mcp", "s" if tls else "", host, port)
     await uvicorn.Server(config).serve()
