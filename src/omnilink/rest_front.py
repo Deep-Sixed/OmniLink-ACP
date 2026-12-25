@@ -325,6 +325,8 @@ def routes(runtime: Any, authenticate: Authenticate, *, challenge: str = "Bearer
         try:
             result = await runtime.dispatcher.call(principal, capability.capability_id, args, check=at_send)
         except Denied as exc:
+            if exc.busy:
+                return _error(503, "the gateway is busy; retry later", **{"Retry-After": "1"})
             if "do not match" in exc.reason:
                 return _error(400, "the request does not match the operation's parameters or body")
             return _error(404, NOT_FOUND)

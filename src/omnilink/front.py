@@ -76,6 +76,7 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 NOT_READY = "Gateway configuration is not available"
 NOT_PERMITTED = "Tool is not permitted"
+BUSY = "Gateway is busy; retry later"          # admission refused the call
 TOOL_ERROR = "Upstream returned a tool error"
 HTTP_ERROR = "Upstream returned HTTP {}"
 GRPC_ERROR = "Upstream returned gRPC status {}"
@@ -194,7 +195,7 @@ class CoreTool(Tool):
         try:
             result = await dispatcher.call(principal, self._capability, arguments, check=at_send)
         except Denied as exc:
-            raise ToolError(NOT_PERMITTED) from exc
+            raise ToolError(BUSY if exc.busy else NOT_PERMITTED) from exc
         except asyncio.CancelledError:
             raise
         except Exception as exc:
