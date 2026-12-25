@@ -33,6 +33,12 @@ is not exposed; the runtime refuses to start if any exists, as Phase 2b did.
 reasons stay in the audit log. An MCP tool error carries the upstream tool's own
 text, after the post-invoke guardrails, as a result would, or ``Upstream returned a
 tool error`` when there is no text to show (see ``mcp_backend``).
+
+**The listener** (``serve``) answers only requests that name it by a loopback name
+(``127.0.0.1``, ``localhost`` or ``::1``, any port) and, from a browser, only pages
+on a loopback origin or its own: a page at another name that DNS rebinding points at
+this machine gets nothing, not even ``/healthz``. It runs under the process's
+connection admission (``listeners.ConnectionGuard``).
 """
 from __future__ import annotations
 
@@ -551,3 +557,31 @@ def build_front(runtime: Any) -> FastMCP:
     server._additional_http_routes.extend(rest_routes(runtime, caller))
     server._additional_http_routes.extend(health_routes(runtime))
     return server
+
+
+# The only Host names the data listener answers to: FastMCP's loopback defaults
+# (127.0.0.1, localhost, ::1; any port) and nothing else.
+ALLOWED_HOSTS: list[str] = []
+ALLOWED_ORIGINS: list[str] = []
+
+
+def http_app(gateway: FastMCP):
+    """The data listener's application: MCP at ``/mcp`` and the A2A, REST and health
+    routes, behind FastMCP's strict Host and Origin guard."""
+    return gateway.http_app(path="/mcp", transport="http", host_origin_protection=True,
+                            allowed_hosts=ALLOWED_HOSTS, allowed_origins=ALLOWED_ORIGINS)
+
+
+async def serve(gateway: FastMCP, port: int, *, host: str = "127.0.0.1", tls: Any = None,
+                guard: Any = None) -> None:
+    """Serve the data listener on loopback until cancelled. ``tls`` is the listeners'
+    TLS 1.3 context (5c-2); ``guard`` the process's connection admission."""
+    import uvicorn
+    import fastmcp
+    from .listeners import ConnectionGuard
+    from .tls import uvicorn_tls
+    guard = guard if guard is not None else ConnectionGuard.for_process()
+    config = uvicorn.Config(http_app(gateway), host=host, port=port, lifespan="on", timeout_graceful_shutdown=2,
+                            log_level=fastmcp.settings.log_level.lower(), **guard.options(uvicorn_tls(tls)))
+    _log.info("Serving MCP on http%s://%s:%d/mcp", "s" if tls else "", host, port)
+    await uvicorn.Server(config).serve()

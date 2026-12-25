@@ -315,15 +315,13 @@ def main() -> None:
         async with Runtime(args.config, database, a2a_facade=args.a2a_facade, plugins=args.plugins) as runtime:
             gateway = build_front(runtime)
             from .listeners import ConnectionGuard, limit_loop_logging, limit_server_logging
-            from .tls import uvicorn_tls
             # One connection budget for every HTTP listener: they share this process's
             # descriptors.
             guard = ConnectionGuard.for_process()
             limit_loop_logging(asyncio.get_running_loop())
             limit_server_logging()
-            planes = [asyncio.create_task(gateway.run_async(transport="http", host=LOOPBACK, port=args.port,
-                                                            path="/mcp",
-                                                            uvicorn_config=guard.options(uvicorn_tls(http_tls)))),
+            from .front import serve as serve_data
+            planes = [asyncio.create_task(serve_data(gateway, args.port, host=LOOPBACK, tls=http_tls, guard=guard)),
                       asyncio.create_task(serve_management(runtime, sock=admin_socket, oauth=admin_oauth,
                                                            tls=http_tls, endpoints=endpoints, guard=guard))]
             if oauth_socket is not None:
