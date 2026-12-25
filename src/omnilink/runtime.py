@@ -474,7 +474,9 @@ class Runtime:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self.ledger.purge)
             with contextlib.suppress(Exception):
-                if self.registry.policy_revision() != self._revision or \
-                        loop.time() - last_sweep >= self.intervals.sweep:
+                # Read off the event loop: the store's lock is held for a whole
+                # transaction, and a change's transaction must never stall the loop.
+                revision = await asyncio.to_thread(self.registry.policy_revision)
+                if revision != self._revision or loop.time() - last_sweep >= self.intervals.sweep:
                     last_sweep = loop.time()
                     await self.sweep()

@@ -354,6 +354,17 @@ from omnilink.core.tasks import TaskLedger
 from omnilink.mcp_backend import MCPAdapter
 from synthetic_adapters import TaskAdapter
 
+# Gated worker threads (threading.Event pairs below) hold a change inside its store
+# transaction. The event loop must keep running meanwhile: a test waits for its gate
+# with ``until(entered.is_set, ...)`` on the loop, which fails if the gate is never
+# reached or the loop stalls, and the gates' own timeout is long, so only the test
+# releases them. Before the runtime's revocation watcher read the policy revision off
+# the loop, that read waited for the held transaction's store lock on the loop thread:
+# the loop froze until the gate released itself, the "held" change had committed by the
+# time the test went on, and test_p3_9r_stopping_drains_a_change_before_the_store_closes
+# failed whenever the watcher's poll fell inside the gate.
+GATE_TIMEOUT = 60.0
+
 LONG = str(Path(__file__).with_name('long_name_upstream.py'))
 STDIO = {'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}
 
@@ -870,12 +881,12 @@ async def test_p3_10_a_cancelled_migration_request_still_completes_the_switch(pl
 
     def gated(*args, **kwargs):
         entered.set()
-        go.wait(10)
+        go.wait(GATE_TIMEOUT)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(registry_mode, '_switch', gated)
     request = asyncio.create_task(p.runtime.migrate(by='root'))
-    await asyncio.to_thread(entered.wait, 10)
+    await until(entered.is_set, GATE_TIMEOUT)
     request.cancel()
     go.set()
     with pytest.raises(asyncio.CancelledError):
@@ -1004,7 +1015,7 @@ def _gate_disable(registry):
 
     def gated(principal, enabled):
         entered.set()
-        go.wait(10)
+        go.wait(GATE_TIMEOUT)
         return real(principal, enabled)
 
     registry.set_principal_enabled = gated
@@ -1017,13 +1028,34 @@ async def test_p3_9r_a_change_cancelled_during_its_worker_still_commits_and_is_s
     entered, go = _gate_disable(p.runtime.registry)
     sweeps = p.runtime.sweeps
     request = asyncio.create_task(p.call('POST', '/clients/alice/disable'))
-    await asyncio.to_thread(entered.wait, 10)
+    await until(entered.is_set, GATE_TIMEOUT)
     request.cancel()
     await asyncio.gather(request, return_exceptions=True)
     sweeps_at_cancel = p.runtime.sweeps
     go.set()
     await until(lambda: not p.runtime.registry.get_principal('alice')['enabled'])
     await until(lambda: p.runtime.sweeps > max(sweeps, sweeps_at_cancel))
+
+
+async def test_a_held_change_does_not_stall_the_event_loop(plane):
+    """While a change holds its transaction (and the store's lock), the runtime's
+    background work must not block the event loop waiting for it."""
+    p = plane
+    await _migrate(p)
+    entered, go = _gate_disable(p.runtime.registry)
+    request = asyncio.create_task(p.call('POST', '/clients/alice/disable'))
+    try:
+        await until(entered.is_set, GATE_TIMEOUT)
+        loop = asyncio.get_running_loop()
+        worst = 0.0
+        for _ in range(20):                       # 2 s: several of the watcher's FAST polls
+            started = loop.time()
+            await asyncio.sleep(0.1)
+            worst = max(worst, loop.time() - started - 0.1)
+        assert worst < 1.0, f'the event loop stalled for {worst:.1f}s'
+    finally:
+        go.set()
+    assert (await request).status_code == 200
 
 
 async def test_p3_9r_stopping_drains_a_change_before_the_store_closes(tmp_path):
@@ -1039,7 +1071,7 @@ async def test_p3_9r_stopping_drains_a_change_before_the_store_closes(tmp_path):
         app = Management(runtime).app()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1') as api:
             request = asyncio.create_task(api.post('/api/v1/clients/alice/disable', headers=_auth(token)))
-            await asyncio.to_thread(entered.wait, 10)
+            await until(entered.is_set, GATE_TIMEOUT)
             stop = asyncio.create_task(runtime.stop())
             await asyncio.sleep(0.3)
             assert not stop.done() and runtime.store is not None          # waiting for the change
@@ -1065,12 +1097,12 @@ async def test_p3_10r_stopping_during_the_switch_waits_for_it(plane, monkeypatch
 
     def gated(*args, **kwargs):
         entered.set()
-        go.wait(10)
+        go.wait(GATE_TIMEOUT)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(registry_mode, '_switch', gated)
     migration = asyncio.create_task(p.runtime.migrate(by='root'))
-    await asyncio.to_thread(entered.wait, 10)
+    await until(entered.is_set, GATE_TIMEOUT)
     stop = asyncio.create_task(p.runtime.stop())
     await asyncio.sleep(0.3)
     assert not stop.done() and p.runtime.store is not None
