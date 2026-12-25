@@ -849,9 +849,12 @@ def bind(port: int, host: str = LOOPBACK) -> socket.socket:
     return bind_socket(port, host)
 
 
-async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls: Any = None) -> None:
+async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls: Any = None,
+                guard: Any = None) -> None:
     """Serve the OAuth listener; ``tls`` is the listeners' TLS 1.3 context (5c-2), and
-    ``settings.tls`` must say the same, so every URL it issues is https."""
+    ``settings.tls`` must say the same, so every URL it issues is https. ``guard`` is
+    the process's connection admission (``listeners.ConnectionGuard``)."""
+    from .listeners import ConnectionGuard
     from .tls import uvicorn_tls
     if bool(tls) != settings.tls:
         raise ValueError("the OAuth settings and the listener disagree about TLS")
@@ -859,8 +862,9 @@ async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls:
         raise ValueError("a public host name needs TLS")
     wrapped, app, _ = build_app(runtime, settings)
     # No access log: authorization URLs carry request IDs and PKCE challenges.
+    guard = guard if guard is not None else ConnectionGuard.for_process()
     config = uvicorn.Config(wrapped, host=LOOPBACK, log_level="warning", lifespan="on", access_log=False,
-                            **uvicorn_tls(tls))
+                            **guard.options(uvicorn_tls(tls)))
     server = uvicorn.Server(config)
     running = asyncio.create_task(server.serve(sockets=[sock]))
     try:

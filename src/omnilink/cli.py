@@ -314,20 +314,28 @@ def main() -> None:
     async def serve() -> None:
         async with Runtime(args.config, database, a2a_facade=args.a2a_facade, plugins=args.plugins) as runtime:
             gateway = build_front(runtime)
+            from .listeners import ConnectionGuard, limit_loop_logging, limit_server_logging
             from .tls import uvicorn_tls
+            # One connection budget for every HTTP listener: they share this process's
+            # descriptors.
+            guard = ConnectionGuard.for_process()
+            limit_loop_logging(asyncio.get_running_loop())
+            limit_server_logging()
             planes = [asyncio.create_task(gateway.run_async(transport="http", host=LOOPBACK, port=args.port,
-                                                            path="/mcp", uvicorn_config=uvicorn_tls(http_tls))),
+                                                            path="/mcp",
+                                                            uvicorn_config=guard.options(uvicorn_tls(http_tls)))),
                       asyncio.create_task(serve_management(runtime, sock=admin_socket, oauth=admin_oauth,
-                                                           tls=http_tls, endpoints=endpoints))]
+                                                           tls=http_tls, endpoints=endpoints, guard=guard))]
             if oauth_socket is not None:
                 from .oauth import serve as serve_oauth
-                planes.append(asyncio.create_task(serve_oauth(runtime, oauth_settings, oauth_socket, http_tls)))
+                planes.append(asyncio.create_task(serve_oauth(runtime, oauth_settings, oauth_socket, http_tls,
+                                                              guard=guard)))
             if args.grpc_port is not None:
                 from .grpc_front import serve as serve_grpc
                 planes.append(asyncio.create_task(serve_grpc(runtime, args.grpc_port, grpc_tls)))
             if secrets_socket is not None:
                 from .secrets_api import serve as serve_secrets
-                planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls)))
+                planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls, guard=guard)))
             try:
                 done, _ = await asyncio.wait(planes, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
