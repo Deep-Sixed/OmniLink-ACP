@@ -1,4 +1,4 @@
-"""OmniLink Vault, phase 5b.2: the Secrets page's API (docs/openbao-phase-5b-plan.md).
+"""OmniLink Vault, phase 5b.2: the Secrets page's API.
 
 Against OpenBao and HashiCorp Vault in development mode, provisioned as in
 test_vault_management (the production management policy for project ``qg``, the

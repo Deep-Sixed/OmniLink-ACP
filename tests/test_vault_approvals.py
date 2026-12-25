@@ -1,5 +1,4 @@
-"""OmniLink Vault, phase 5c.4: operations held for the owner's approval
-(docs/openbao-phase-5c-plan.md "5c.4").
+"""OmniLink Vault, phase 5c.4: operations held for the owner's approval.
 
 On OpenBao and HashiCorp Vault, provisioned as in 5c.1 (tests/test_vault_secrets_api.py):
 ``alice`` is the AppRole ``claude-code`` in ``g-qg-rwd``. A grant with ``approval``

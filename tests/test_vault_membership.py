@@ -1,5 +1,5 @@
-"""OmniLink Vault, phase 5c.0: project groups grant only principals (the design's
-membership-enforcement gate, docs/openbao-phase-5c-plan.md).
+"""OmniLink Vault, phase 5c.0: project groups grant only principals (the
+membership-enforcement gate).
 
 Against OpenBao and HashiCorp Vault in development mode, provisioned with the real
 administrator tool (deploy/openbao/scripts/vault_admin.py: add-project, add-principal,

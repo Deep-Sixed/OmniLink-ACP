@@ -1,5 +1,4 @@
-"""OmniLink Vault, phase 5c.2: ``omnilink vault`` and the ``jarvis-secret`` wrapper
-(docs/openbao-phase-5c-plan.md, docs/openbao-secrets-design.md "Commands").
+"""OmniLink Vault, phase 5c.2: ``omnilink vault`` and the ``jarvis-secret`` wrapper.
 
 A principal's command line for the secrets API (5c.1). It keeps ``jarvis-secret``'s
 five commands, their output and their exit codes, and adds ``run``, ``list``,

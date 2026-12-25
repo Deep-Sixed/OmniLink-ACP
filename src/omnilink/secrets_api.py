@@ -1,5 +1,4 @@
-"""OmniLink Vault, phase 5c.1: the secrets API for principals
-(docs/openbao-phase-5c-plan.md, docs/openbao-secrets-design.md "Agent and CLI access").
+"""OmniLink Vault, phase 5c.1: the secrets API for principals.
 
 Agents, scripts, services and CLI users read and write the secrets they are granted
 through OmniLink, never the backend directly:

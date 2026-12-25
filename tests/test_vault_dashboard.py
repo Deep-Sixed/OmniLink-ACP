@@ -1,5 +1,5 @@
 """OmniLink Vault, phase 5b.1, in a real browser: the dashboard's Vault page (12) and
-its status strip item, against both backends (docs/openbao-phase-5b-plan.md)."""
+its status strip item, against both backends."""
 import asyncio
 import contextlib
 import json

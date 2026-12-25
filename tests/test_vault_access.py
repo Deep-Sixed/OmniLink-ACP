@@ -1,5 +1,5 @@
 """OmniLink Vault, phase 5c.4: the Access page's API, held operations in the
-management API, and g-* group membership (docs/openbao-phase-5c-plan.md "5c.4").
+management API, and g-* group membership.
 
 Against OpenBao and HashiCorp Vault in development mode, provisioned as in
 test_vault_management: the production management policy and a TOTP dashboard user.

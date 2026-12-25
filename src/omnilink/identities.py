@@ -1,7 +1,7 @@
 """Agent identity records and the migration of today's principals (AC-M1, M1-B).
 
-Design: docs/agent-identity-records.md. Records only: nothing in authorization reads
-them yet, so they change no decision OmniLink makes.
+Records only: nothing in authorization reads them yet, so they change no decision
+OmniLink makes.
 
 - **Principals are never changed.** An association links a principal to its provider
   account, client registration and, optionally, a worker instance and a pinned agent

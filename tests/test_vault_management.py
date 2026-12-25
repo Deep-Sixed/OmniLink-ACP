@@ -1,5 +1,4 @@
-"""OmniLink Vault, phase 5b.1: the dashboard's management session
-(docs/openbao-phase-5b-plan.md).
+"""OmniLink Vault, phase 5b.1: the dashboard's management session.
 
 Against OpenBao and HashiCorp Vault in development mode, provisioned with the
 production management policy (``omnilink-manager`` from ``vault_admin.py``), the

@@ -1,5 +1,4 @@
-"""OmniLink Vault, phase 5c.1: the secrets API for principals
-(docs/openbao-phase-5c-plan.md).
+"""OmniLink Vault, phase 5c.1: the secrets API for principals.
 
 Against OpenBao and HashiCorp Vault in development mode, provisioned with the real
 administrator tool (deploy/openbao/scripts/vault_admin.py: add-project, add-principal,

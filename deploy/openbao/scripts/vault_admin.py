@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OmniLink Vault administration, phase 2 (docs/openbao-phase-2-plan.md).
+"""OmniLink Vault administration, phase 2.
 
 One tool for both backends (OpenBao and HashiCorp Vault): it uses only the shared
 HTTP API, never a backend CLI or plugin. Run by the owner ADMINISTRATOR (userpass-admin

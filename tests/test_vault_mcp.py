@@ -1,4 +1,4 @@
-"""OmniLink Vault, phase 5c.3: the vault as MCP tools (docs/openbao-phase-5c-plan.md).
+"""OmniLink Vault, phase 5c.3: the vault as MCP tools.
 
 On OpenBao and HashiCorp Vault, provisioned as in test_vault_secrets_api, through real
 MCP clients on both of OmniLink's MCP listeners: the data port with alice's static

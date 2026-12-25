@@ -1,6 +1,5 @@
-"""OmniLink Vault, phase 5b.3: the Bindings, Health and Backend pages' API
-(docs/openbao-phase-5b-plan.md), against OpenBao and HashiCorp Vault in development
-mode (provisioned as in test_vault_management)."""
+"""OmniLink Vault, phase 5b.3: the Bindings, Health and Backend pages' API, against
+OpenBao and HashiCorp Vault in development mode (provisioned as in test_vault_management)."""
 import json
 import os
 import time

@@ -28,7 +28,7 @@ _log = logging.getLogger(__name__)
 # its own session and process group). Recording them lets invoke() kill and reap a
 # child that the SDK's own shutdown left running, for example because a cleanup
 # deadline interrupted its SIGTERM/SIGKILL escalation. Private SDK dependency:
-# revalidate before upgrading mcp (docs/phase-2b.md).
+# revalidate before upgrading mcp.
 _spawned: contextvars.ContextVar[list | None] = contextvars.ContextVar("omnilink_spawned", default=None)
 _sdk_create_process = _mcp_stdio._create_platform_compatible_process
 

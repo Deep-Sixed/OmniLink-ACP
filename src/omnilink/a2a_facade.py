@@ -2,8 +2,8 @@
 
 For MCP clients without native A2A support. It is an adapter over the same routing
 and policy layer as the A2A front end, so authorization, ownership and audit behave
-identically; it adds no credential and no application-specific schema (the Nexus
-facade's per-agent tools are not inherited). Off unless the operator enables it
+identically; it adds no credential, no application-specific schema and no per-agent
+tools. Off unless the operator enables it
 (``--a2a-facade``).
 
 - ``a2a_list_agents``: the agents the caller holds agent-level authority over, with

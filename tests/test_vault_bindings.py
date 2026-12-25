@@ -1,4 +1,4 @@
-"""OmniLink Vault, phase 5.3: the binding source (docs/openbao-phase-5-plan.md).
+"""OmniLink Vault, phase 5.3: the binding source.
 
 A principal-mode upstream's per-principal binding holds a vault reference instead of
 a secret file: ``omnilink-admin set-credential <principal> <namespace> --from-vault
