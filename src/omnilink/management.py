@@ -225,6 +225,8 @@ AUDIT_EXPORT: dict[str, Callable[[Any], bool]] = {
     "method": _enum(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")),
     "action": lambda v: v in ACTIONS,
     "config_mode": _enum(("file", "registry")),
+    # A refused client token's reason class; never the token or its hash.
+    "auth_failure": _enum(("malformed", "unknown", "disabled", "expired", "inactive")),
     # OAuth (4a): client IDs are the authorization server's own, grant IDs its own
     # random hex; both must name a record the registry holds. Scopes are an
     # enumeration.

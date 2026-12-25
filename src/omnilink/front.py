@@ -65,6 +65,7 @@ from .auth import MIN_TOKEN_LENGTH, hash_token
 from .capabilities import CapabilityError, parse_capability
 from .config_sync import SyncState
 from .core.adapter import Status
+from .core.audit import AuditUnavailable
 from .core.dispatch import Denied, Dispatcher
 from .core.oauth import access_current
 from .core.model import Capability
@@ -490,15 +491,55 @@ class CoreProvider(Provider):
         return None if capability is None else self._tool(capability, name)
 
 
+AUTH_FAILURES = ("malformed", "unknown", "disabled", "expired", "inactive")
+AUTH_AUDIT_INTERVAL = 60.0
+
+
+class AuthFailureAudit:
+    """``principal.auth_failed`` for a client token the data listener refuses:
+    at most one event per interval for each (reason, principal) pair, carrying in
+    ``count`` how many refusals it stands for (those held back since the last one
+    included). The token itself is never recorded, nor its hash; the principal only
+    when the token is one a principal holds (``disabled``, ``expired``). The pairs are
+    bounded by the principals, plus ``malformed`` and ``unknown`` once each.
+
+    A request without a credential is not an attempt with one, and is not audited."""
+
+    def __init__(self, runtime: Any, interval: float = AUTH_AUDIT_INTERVAL, clock=time.monotonic):
+        self.runtime, self.interval, self.clock = runtime, interval, clock
+        self._windows: dict[tuple[str, str | None], list] = {}       # key -> [opened, held]
+
+    async def refused(self, failure: str, principal: str | None) -> None:
+        key = (failure, principal)
+        now = self.clock()
+        window = self._windows.get(key)
+        if window is not None and now - window[0] < self.interval:
+            window[1] += 1
+            return
+        count = 1 + (window[1] if window else 0)
+        self._windows[key] = [now, 0]
+        fields: dict[str, Any] = {"outcome": "deny", "auth_failure": failure, "count": count}
+        if principal is not None:
+            fields["principal_id"] = principal
+        try:
+            await asyncio.to_thread(self.runtime.registry.audit.record, "principal.auth_failed", **fields)
+        except (AuditUnavailable, ValueError):  # the refusal stands whatever the audit does
+            _log.error("Could not audit a refused client token (%s)", failure)
+
+
 class CoreTokenVerifier(TokenVerifier):
     """Bearer tokens checked against the registry on every HTTP request."""
 
     def __init__(self, runtime: Any):
         super().__init__()
         self.runtime = runtime
+        self.failures = AuthFailureAudit(runtime)
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if not self.runtime.state.ready or not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH:
+        if not self.runtime.state.ready:
+            return None
+        if not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH:
+            await self.failures.refused("malformed", None)
             return None
         # Administrator tokens are never accepted here: they are not principals, and the
         # database keeps the two kinds of token hash disjoint. The ``omla_`` prefix is
@@ -506,10 +547,13 @@ class CoreTokenVerifier(TokenVerifier):
         # it keeps working.
         found = await asyncio.to_thread(self.runtime.registry.principal_for_token, hash_token(token))
         if found is None:
+            holder, failure = await asyncio.to_thread(self.runtime.registry.token_refusal, hash_token(token))
+            await self.failures.refused(failure, holder)
             return None
         principal, expires_at = found
         expires = int(expires_at.timestamp()) if expires_at else None
         if expires is not None and expires <= time.time():
+            await self.failures.refused("expired", principal)
             return None
         if not self.runtime.state.ready:          # re-checked after the lookup's await
             return None
