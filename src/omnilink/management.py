@@ -581,6 +581,8 @@ class Endpoints:
     admin_port: int | None = None
     grpc_port: int | None = None
     redirect_hosts: tuple[str, ...] = ()
+    redirect_uris: tuple[str, ...] = ()
+    client_metadata_hosts: tuple[str, ...] = ()
     principal_hints: tuple[tuple[str, str], ...] = ()
 
 
@@ -1984,6 +1986,8 @@ class Management:
             return out
 
         return {"public": public, "local": local, "redirect_hosts": list(e.redirect_hosts),
+                "redirect_uris": list(e.redirect_uris),
+                "client_metadata_hosts": list(e.client_metadata_hosts),
                 "principal_hints": [{"host": h, "principal": p} for h, p in e.principal_hints],
                 "upstream_gateways": await asyncio.to_thread(gateways)}
 

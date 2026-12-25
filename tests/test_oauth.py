@@ -28,7 +28,7 @@ from omnilink.core.oauth import OAuthState
 from omnilink.core.store import Store
 from omnilink.front import build_front
 from omnilink.management import serve as serve_management
-from omnilink.oauth import OAuthSettings, bind, serve as serve_oauth
+from omnilink.oauth import OAuthSettings, bind, check_redirect, normal_redirect, serve as serve_oauth
 
 from conftest import client, free_port, serve
 from test_front import Setup
@@ -88,7 +88,8 @@ async def world(tmp_path):
         runtime.admins.create('watcher', 'viewer')
         logins = Logins(runtime.store, runtime.registry.audit)
         seeds = {'root': logins.set('root', PASS), 'watcher': logins.set('watcher', PASS)}
-        settings = OAuthSettings(free_port(), redirect_hosts=('client.example',))
+        settings = OAuthSettings(free_port(), redirect_hosts=('client.example',),
+                                 redirect_uris=(normal_redirect('https://exact.example/rest/cb'),))
         async with listening(runtime, settings) as http:
             yield World(setup, runtime, settings, http, seeds, root_token)
 
@@ -328,6 +329,41 @@ async def test_a_refused_hostless_redirect_shows_nothing_of_the_uri_but_its_sche
         response = await register(world, redirect=uri)
     assert response.status_code == 400 and response.json()['error'] == 'invalid_redirect_uri'
     assert 'secret' not in response.text and 'secret' not in caplog.text
+
+
+@pytest.mark.parametrize('uri', ['https://exact.example/rest/cb', 'HTTPS://Exact.Example:443/rest/cb'])
+async def test_registration_accepts_an_allowed_exact_redirect_uri_however_it_is_written(world, uri):
+    assert (await register(world, redirect=uri)).status_code == 201
+
+
+@pytest.mark.parametrize('uri', ['https://exact.example/other', 'https://exact.example/rest/cb/',
+                                 'https://exact.example/rest/cb?next=x', 'https://exact.example/REST/cb',
+                                 'https://exact.example:8443/rest/cb', 'http://exact.example/rest/cb',
+                                 'https://sub.exact.example/rest/cb'])
+async def test_an_exact_redirect_uri_allows_nothing_else_on_its_host(world, uri):
+    response = await register(world, redirect=uri)
+    assert response.status_code == 400 and response.json()['error'] == 'invalid_redirect_uri'
+    assert '/rest' not in response.json()['error_description'].lower().split('refused')[-1]
+
+
+async def test_a_client_with_several_redirects_is_refused_whole_naming_the_first_refused_host(world):
+    """As Perplexity registers: every redirect in its metadata, here one host not allowed."""
+    uris = ['https://client.example/cb', 'https://exact.example/rest/cb', 'https://staging.other.example/rest/cb',
+            'https://testing.other.example/rest/cb']
+    response = await register(world, redirect_uris=uris)
+    assert response.status_code == 400
+    assert response.json()['error_description'].endswith('refused https://staging.other.example')
+    assert world.store.query('SELECT * FROM oauth_clients') == []
+    assert (await register(world, redirect_uris=uris[:2])).status_code == 201
+
+
+def test_check_redirect_compares_exact_uris_in_normal_form():
+    allowed = (normal_redirect('https://a.example/cb'),)
+    check_redirect(normal_redirect('https://A.example/cb'), (), allowed)
+    for uri in ('https://a.example/cb2', 'https://a.example/', 'https://b.example/cb'):
+        with pytest.raises(Exception):
+            check_redirect(normal_redirect(uri), (), allowed)
+    check_redirect('https://b.example/anything', ('b.example',), allowed)
 
 
 async def test_registration_accepts_allowed_https_and_loopback_only_for_public_clients(world):
@@ -773,6 +809,12 @@ def test_set_admin_login_reads_the_passphrase_from_stdin_and_prints_the_seed_onc
     (['--oauth-port', '{data}'], 'must differ'),
     (['--oauth-port', '{free}', '--oauth-access-seconds', '5'], 'between 60 and 3600'),
     (['--oauth-port', '{free}', '--oauth-redirect-host', 'https://x'], 'DNS host name'),
+    (['--oauth-port', '{free}', '--oauth-redirect-uri', 'http://client.example/cb'], 'https URI'),
+    (['--oauth-port', '{free}', '--oauth-redirect-uri', 'https://user:pw@client.example/cb'], 'https URI'),
+    (['--oauth-port', '{free}', '--oauth-redirect-uri', 'https://client.example/cb#f'], 'https URI'),
+    (['--oauth-port', '{free}', '--oauth-redirect-uri', 'https://localhost/cb'], 'https URI'),
+    (['--oauth-port', '{free}', '--oauth-redirect-uri', 'client.example/cb'], 'https URI'),
+    (['--oauth-port', '{free}', '--oauth-client-metadata-host', 'https://www.perplexity.ai'], 'DNS host name'),
 ])
 def test_the_cli_validates_the_oauth_options(tmp_path, args, message):
     data = free_port()
@@ -797,7 +839,8 @@ async def test_the_cli_serves_the_oauth_listener_beside_the_others(tmp_path):
         'servers': [{'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}],
         'clients': [{'id': 'alice', 'token_sha256': hash_token(token), 'allow': ['mcp:mock/echo']}]}))
     process = subprocess.Popen([sys.executable, '-m', 'omnilink.cli', '--config', str(config), '--port', str(data),
-                                '--admin-port', str(admin_port), '--oauth-port', str(oauth_port)],
+                                '--admin-port', str(admin_port), '--oauth-port', str(oauth_port),
+                                '--oauth-redirect-uri', 'HTTPS://Exact.Example/rest/cb'],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     issuer = f'http://127.0.0.1:{oauth_port}'
     try:
@@ -814,6 +857,11 @@ async def test_the_cli_serves_the_oauth_listener_beside_the_others(tmp_path):
                 pytest.fail('the OAuth listener did not start')
             assert meta['issuer'].rstrip('/') == issuer
             assert (await http.post(issuer + '/mcp', json={})).status_code == 401
+            body = {'redirect_uris': ['https://exact.example/rest/cb'], 'token_endpoint_auth_method': 'none',
+                    'grant_types': ['authorization_code', 'refresh_token'], 'response_types': ['code']}
+            assert (await http.post(issuer + '/register', json=body)).status_code == 201     # --oauth-redirect-uri
+            body['redirect_uris'] = ['https://exact.example/rest/other']
+            assert (await http.post(issuer + '/register', json=body)).status_code == 400
         async with client(f'http://127.0.0.1:{data}/mcp', token) as c:          # the static listener is unchanged
             assert [t.name for t in await c.list_tools()] == ['mock__echo']
         with pytest.raises(Exception):                                          # and the OAuth one refuses its token
