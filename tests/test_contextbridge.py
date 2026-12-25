@@ -71,11 +71,13 @@ class World:
         return [e for e in self.audit() if e.get('tool') or e.get('event') in ('tool_call', 'call')]
 
 
-async def start(tmp_path, *, bridge_kwargs=None, **cfg):
+async def start(tmp_path, *, bridge_kwargs=None, upstream=None, **cfg):
     bridge_cm = running(tmp_path / 'bridge', **(bridge_kwargs or {}))
     bridge = await bridge_cm.__aenter__()
     setup = Setup(tmp_path)
-    setup.write(configured(setup, bridge, await catalogue(bridge, tmp_path / 'cb-tools.json'), **cfg))
+    written = configured(setup, bridge, await catalogue(bridge, tmp_path / 'cb-tools.json'), **cfg)
+    written['contextbridge'][0].update(upstream or {})
+    setup.write(written)
     runtime_cm = setup.runtime()
     runtime = await runtime_cm.__aenter__()
     serve_cm = serve(build_front(runtime))
@@ -191,11 +193,11 @@ async def test_a_tool_without_a_device_is_not_refused_for_a_delegation_without_l
 
 
 async def test_contextbridges_error_text_is_shown_for_a_call_that_names_its_device(tmp_path, monkeypatch):
-    """A tool error's text reaches the caller when the call names its device: then
-    ContextBridge answers about that device. A call naming none can be answered with
+    """Where the operator allows this upstream's error text, it reaches the caller when
+    the call names its device: then ContextBridge answers about that device. A call naming none can be answered with
     a choice of devices the delegation does not show, so it gets the fixed text."""
     ignoring_requested_devices(monkeypatch)
-    w, close = await start(tmp_path)
+    w, close = await start(tmp_path, upstream={'error_text': True})
     try:
         await delegate(w.runtime, w.bridge, 'alice', devices=('local', 'workstation'))
         async with w.client() as c:
@@ -206,6 +208,17 @@ async def test_contextbridges_error_text_is_shown_for_a_call_that_names_its_devi
             assert str(named.value) == 'No such file: missing.txt'
             with pytest.raises(ToolError, match='^Upstream returned a tool error$'):     # local, by default
                 await c.call_tool('cb__read_file', {'path': 'missing.txt'})
+    finally:
+        await close()
+
+
+async def test_contextbridges_error_text_is_withheld_by_default(tmp_path):
+    w, close = await start(tmp_path)
+    try:
+        await delegate(w.runtime, w.bridge, 'alice', devices=('local',))
+        async with w.client() as c:
+            with pytest.raises(ToolError, match='^Upstream returned a tool error$'):
+                await c.call_tool('cb__read_file', {'path': 'missing.txt', 'device': 'local'})
     finally:
         await close()
 
