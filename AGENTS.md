@@ -2,7 +2,7 @@
 
 All general development happens in this repository: features, fixes, refactoring, tests,
 documentation and dependency updates. It is **public**. A separate downstream repository
-holds the maintainer's own deployment and imports this one's releases.
+holds the maintainer's own deployment and imports this one's milestones.
 
 ## The flow
 
@@ -10,8 +10,9 @@ holds the maintainer's own deployment and imports this one's releases.
 2. The `gateway` workflow must pass: `test-local` and `test-core`, on Python 3.12, 3.13
    and 3.14.
 3. The maintainer reviews and merges.
-4. For a milestone, the maintainer publishes a GitHub Release from a tag on `main`. That is
-   the only thing downstream imports. A draft or a pre-release is not imported.
+4. For a milestone, the maintainer tags a commit on `main` as `vX.Y.Z`. The tag is what
+   downstream imports, with or without a GitHub Release. Other tags, such as `v1.0.0-rc1`,
+   are not imported.
 
 ## Rules
 
