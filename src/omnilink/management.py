@@ -225,6 +225,8 @@ AUDIT_EXPORT: dict[str, Callable[[Any], bool]] = {
     "method": _enum(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")),
     "action": lambda v: v in ACTIONS,
     "config_mode": _enum(("file", "registry")),
+    # A refused client token's reason class; never the token or its hash.
+    "auth_failure": _enum(("malformed", "unknown", "disabled", "expired", "inactive")),
     # OAuth (4a): client IDs are the authorization server's own, grant IDs its own
     # random hex; both must name a record the registry holds. Scopes are an
     # enumeration.
@@ -2169,14 +2171,19 @@ def bind(port: int, host: str = LOOPBACK) -> socket.socket:
 
 
 async def serve(runtime: Any, port: int | None = None, sock: socket.socket | None = None,
-                oauth: AdminOAuth | None = None, tls: Any = None, endpoints: Endpoints | None = None) -> None:
+                oauth: AdminOAuth | None = None, tls: Any = None, endpoints: Endpoints | None = None,
+                guard: Any = None) -> None:
     """Serve the management API on loopback until cancelled; with ``tls`` (the
     listeners' TLS 1.3 context, 5c-2), over TLS only. ``endpoints`` says where the
-    gateway's listeners are (7a)."""
+    gateway's listeners are (7a). ``guard`` is the process's connection admission
+    (``listeners.ConnectionGuard``), shared with the other listeners; a guard of its
+    own when not given."""
+    from .listeners import ConnectionGuard
     from .tls import uvicorn_tls
+    guard = guard if guard is not None else ConnectionGuard.for_process()
     sock = sock if sock is not None else bind(port)
     config = uvicorn.Config(Management(runtime, oauth, endpoints).app(), host=LOOPBACK, log_level="warning",
-                            lifespan="off", access_log=False, **uvicorn_tls(tls))
+                            lifespan="off", access_log=False, **guard.options(uvicorn_tls(tls)))
     try:
         await uvicorn.Server(config).serve(sockets=[sock])
     finally:

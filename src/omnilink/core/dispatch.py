@@ -79,12 +79,21 @@ def correlation(value: str | None) -> str | None:
 __all__ = ["Denied", "Dispatcher", "Prepared", "StreamClosed", "same_authority", "validate_against"]
 
 
+# The reason of a call refused by bounded admission (5c-1): the gateway is busy,
+# not the caller unauthorized, so front ends tell the client to retry.
+CAPACITY = "too many calls in flight"
+
+
 class Denied(Exception):
     """The call was refused before reaching the upstream."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+    @property
+    def busy(self) -> bool:
+        return self.reason == CAPACITY
 
 
 class StreamClosed(Exception):
@@ -563,8 +572,8 @@ class Dispatcher:
         if self._in_flight >= self.limits.max_in_flight or \
                 self._per_principal.get(principal, 0) >= self.limits.max_in_flight_per_principal:
             self.audit("invoke.denied", None, principal, prepared.request.capability_id,
-                       prepared.request.request_id, reason="too many calls in flight", mode=str(prepared.request.mode))
-            raise Denied("too many calls in flight")
+                       prepared.request.request_id, reason=CAPACITY, mode=str(prepared.request.mode))
+            raise Denied(CAPACITY)
         self._in_flight += 1
         self._per_principal[principal] = self._per_principal.get(principal, 0) + 1
 

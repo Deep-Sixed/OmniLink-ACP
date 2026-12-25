@@ -33,6 +33,13 @@ is not exposed; the runtime refuses to start if any exists, as Phase 2b did.
 reasons stay in the audit log. An MCP tool error carries the upstream tool's own
 text, after the post-invoke guardrails, as a result would, or ``Upstream returned a
 tool error`` when there is no text to show (see ``mcp_backend``).
+
+**The listener** (``serve``) answers only requests that name it by a loopback name
+(``127.0.0.1``, ``localhost`` or ``::1``, any port) and, from a browser, only pages
+on a loopback origin or its own: a page at another name that DNS rebinding points at
+this machine gets nothing, not even ``/healthz``. It runs under the process's
+connection admission (``listeners.ConnectionGuard``), and its MCP sessions stay
+stateful, limited per principal and ended when idle (``sessions.SessionLimits``).
 """
 from __future__ import annotations
 
@@ -58,6 +65,7 @@ from .auth import MIN_TOKEN_LENGTH, hash_token
 from .capabilities import CapabilityError, parse_capability
 from .config_sync import SyncState
 from .core.adapter import Status
+from .core.audit import AuditUnavailable
 from .core.dispatch import Denied, Dispatcher
 from .core.oauth import access_current
 from .core.model import Capability
@@ -68,6 +76,7 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 NOT_READY = "Gateway configuration is not available"
 NOT_PERMITTED = "Tool is not permitted"
+BUSY = "Gateway is busy; retry later"          # admission refused the call
 TOOL_ERROR = "Upstream returned a tool error"
 HTTP_ERROR = "Upstream returned HTTP {}"
 GRPC_ERROR = "Upstream returned gRPC status {}"
@@ -186,7 +195,7 @@ class CoreTool(Tool):
         try:
             result = await dispatcher.call(principal, self._capability, arguments, check=at_send)
         except Denied as exc:
-            raise ToolError(NOT_PERMITTED) from exc
+            raise ToolError(BUSY if exc.busy else NOT_PERMITTED) from exc
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -483,15 +492,55 @@ class CoreProvider(Provider):
         return None if capability is None else self._tool(capability, name)
 
 
+AUTH_FAILURES = ("malformed", "unknown", "disabled", "expired", "inactive")
+AUTH_AUDIT_INTERVAL = 60.0
+
+
+class AuthFailureAudit:
+    """``principal.auth_failed`` for a client token the data listener refuses:
+    at most one event per interval for each (reason, principal) pair, carrying in
+    ``count`` how many refusals it stands for (those held back since the last one
+    included). The token itself is never recorded, nor its hash; the principal only
+    when the token is one a principal holds (``disabled``, ``expired``). The pairs are
+    bounded by the principals, plus ``malformed`` and ``unknown`` once each.
+
+    A request without a credential is not an attempt with one, and is not audited."""
+
+    def __init__(self, runtime: Any, interval: float = AUTH_AUDIT_INTERVAL, clock=time.monotonic):
+        self.runtime, self.interval, self.clock = runtime, interval, clock
+        self._windows: dict[tuple[str, str | None], list] = {}       # key -> [opened, held]
+
+    async def refused(self, failure: str, principal: str | None) -> None:
+        key = (failure, principal)
+        now = self.clock()
+        window = self._windows.get(key)
+        if window is not None and now - window[0] < self.interval:
+            window[1] += 1
+            return
+        count = 1 + (window[1] if window else 0)
+        self._windows[key] = [now, 0]
+        fields: dict[str, Any] = {"outcome": "deny", "auth_failure": failure, "count": count}
+        if principal is not None:
+            fields["principal_id"] = principal
+        try:
+            await asyncio.to_thread(self.runtime.registry.audit.record, "principal.auth_failed", **fields)
+        except (AuditUnavailable, ValueError):  # the refusal stands whatever the audit does
+            _log.error("Could not audit a refused client token (%s)", failure)
+
+
 class CoreTokenVerifier(TokenVerifier):
     """Bearer tokens checked against the registry on every HTTP request."""
 
     def __init__(self, runtime: Any):
         super().__init__()
         self.runtime = runtime
+        self.failures = AuthFailureAudit(runtime)
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if not self.runtime.state.ready or not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH:
+        if not self.runtime.state.ready:
+            return None
+        if not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH:
+            await self.failures.refused("malformed", None)
             return None
         # Administrator tokens are never accepted here: they are not principals, and the
         # database keeps the two kinds of token hash disjoint. The ``omla_`` prefix is
@@ -499,10 +548,13 @@ class CoreTokenVerifier(TokenVerifier):
         # it keeps working.
         found = await asyncio.to_thread(self.runtime.registry.principal_for_token, hash_token(token))
         if found is None:
+            holder, failure = await asyncio.to_thread(self.runtime.registry.token_refusal, hash_token(token))
+            await self.failures.refused(failure, holder)
             return None
         principal, expires_at = found
         expires = int(expires_at.timestamp()) if expires_at else None
         if expires is not None and expires <= time.time():
+            await self.failures.refused("expired", principal)
             return None
         if not self.runtime.state.ready:          # re-checked after the lookup's await
             return None
@@ -551,3 +603,36 @@ def build_front(runtime: Any) -> FastMCP:
     server._additional_http_routes.extend(rest_routes(runtime, caller))
     server._additional_http_routes.extend(health_routes(runtime))
     return server
+
+
+# The only Host names the data listener answers to: FastMCP's loopback defaults
+# (127.0.0.1, localhost, ::1; any port) and nothing else.
+ALLOWED_HOSTS: list[str] = []
+ALLOWED_ORIGINS: list[str] = []
+
+
+def http_app(gateway: FastMCP, sessions: Any = None):
+    """The data listener's application: MCP at ``/mcp`` and the A2A, REST and health
+    routes, behind FastMCP's strict Host and Origin guard, with stateful MCP sessions
+    limited per principal (``sessions.SessionLimits``)."""
+    from .sessions import SessionLimits, limit_sessions
+    app = gateway.http_app(path="/mcp", transport="http", host_origin_protection=True,
+                           allowed_hosts=ALLOWED_HOSTS, allowed_origins=ALLOWED_ORIGINS)
+    return limit_sessions(app, sessions if sessions is not None else SessionLimits())
+
+
+async def serve(gateway: FastMCP, port: int, *, host: str = "127.0.0.1", tls: Any = None,
+                guard: Any = None, sessions: Any = None) -> None:
+    """Serve the data listener on loopback until cancelled. ``tls`` is the listeners'
+    TLS 1.3 context (5c-2); ``guard`` the process's connection admission; ``sessions``
+    the MCP session limits (default ``SessionLimits()``)."""
+    import uvicorn
+    import fastmcp
+    from .listeners import ConnectionGuard
+    from .tls import uvicorn_tls
+    guard = guard if guard is not None else ConnectionGuard.for_process()
+    config = uvicorn.Config(http_app(gateway, sessions), host=host, port=port, lifespan="on",
+                            timeout_graceful_shutdown=2,
+                            log_level=fastmcp.settings.log_level.lower(), **guard.options(uvicorn_tls(tls)))
+    _log.info("Serving MCP on http%s://%s:%d/mcp", "s" if tls else "", host, port)
+    await uvicorn.Server(config).serve()
