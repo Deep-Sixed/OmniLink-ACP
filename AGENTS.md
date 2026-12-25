@@ -6,7 +6,7 @@ holds the maintainer's own deployment and imports this one's milestones.
 
 ## The flow
 
-1. Branch from the latest `main` and open a pull request against `main`.
+1. Branch from the latest `main` and open a pull request against `main`, one per change.
 2. The `gateway` workflow must pass: `test-local` and `test-core`, on Python 3.12, 3.13
    and 3.14.
 3. The maintainer reviews and merges.
@@ -26,7 +26,11 @@ holds the maintainer's own deployment and imports this one's milestones.
   examples use names such as `workstation`, `desktop` and `vault.example.com`.
 - **Never push a branch from a private repository here:** it carries that repository's
   history. Apply only the change itself, and check every line first.
-- **Do not publish the details of an unfixed vulnerability.** Tell the maintainer privately.
+- **Do not publish the details of an unfixed vulnerability**, and do not push a fix for one
+  without the maintainer's go-ahead: pushing any branch makes the problem public, and running
+  gateways may need the fix first. Tell the maintainer privately.
+- **Never edit a migration** in `src/omnilink/core/store.py` that is already on `main`, not
+  even its comments: the store compares its SQL text at startup. Add a new one.
 - Add tests with a change in behaviour, and update the documentation it affects.
 
 ## Running the tests
@@ -34,8 +38,10 @@ holds the maintainer's own deployment and imports this one's milestones.
 ```sh
 python -m pip install '.[test,browser]'
 python -m playwright install chromium
+npm ci --prefix tests/interop --ignore-scripts
 python -m pytest -q
 ```
 
-Tests that need bubblewrap, OpenBao, Vault or Node are skipped when these are missing. CI
-runs them all; `.github/workflows/ci.yml` shows the setup.
+Tests that need bubblewrap, OpenBao, Vault or Node are skipped when these are missing, so
+check the skip count before calling a run complete. CI runs them all;
+`.github/workflows/ci.yml` shows the setup.
