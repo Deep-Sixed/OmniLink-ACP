@@ -431,7 +431,7 @@ class Runtime:
         """One revocation sweep; never two at once."""
         async with self._sweep_lock:
             self.sweeps += 1
-            revision = self.registry.policy_revision()
+            revision = await asyncio.to_thread(self.registry.policy_revision)     # off the loop, as below
             try:
                 affected = await self.ledger.enforce_revocations()
             except asyncio.CancelledError:
