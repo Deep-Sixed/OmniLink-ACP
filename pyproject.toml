@@ -39,8 +39,7 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 packages = ["src/omnilink"]
 
-# The source distribution carries what builds and tests OmniLink ACP, never the
-# recovered historical reference (legacy/), which the MIT licence does not cover.
+# The source distribution carries what builds and tests OmniLink ACP.
 # CI checks both artifacts' contents.
 [tool.hatch.build.targets.sdist]
 only-include = ["src", "tests", "docs", "LICENSE", "README.md", "pyproject.toml"]

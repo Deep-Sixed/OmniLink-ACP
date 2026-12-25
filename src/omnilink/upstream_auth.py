@@ -1,7 +1,7 @@
 """Upstream authorizations (milestone 7a): what OmniLink holds, per principal, to act
 on an upstream, as the management API reads it.
 
-Two kinds, one model (docs/phase-7.md):
+Two kinds, one model:
 
 - ``oauth_delegation``: a principal's own OAuth delegation, approved in the upstream's
   consent. ContextBridge's (4e) is the first, with the whole lifecycle: link, re-link,

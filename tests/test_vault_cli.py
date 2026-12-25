@@ -1,10 +1,9 @@
-"""OmniLink Vault, phase 5c.2: ``omnilink vault`` and the ``jarvis-secret`` wrapper
-(docs/openbao-phase-5c-plan.md).
+"""OmniLink Vault, phase 5c.2: ``omnilink vault`` and the ``jarvis-secret`` wrapper.
 
 End to end, on OpenBao and HashiCorp Vault: the secrets API (5c.1) listens on
 loopback, provisioned as in test_vault_secrets_api, and the commands run as
 subprocesses, as scripts run them. ``jarvis-secret``'s output and exit codes are those
-of Deep-Sixed/Nexus ``scripts/jarvis-secret`` and ``keepass_batch.py`` at ``1ee2d52``.
+of the original script it replaces.
 """
 import asyncio
 import contextlib

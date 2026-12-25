@@ -1,5 +1,4 @@
-"""OmniLink Vault, phase 5b: the dashboard's management session
-(docs/openbao-phase-5b-plan.md, docs/openbao-secrets-design.md "Identities").
+"""OmniLink Vault, phase 5b: the dashboard's management session.
 
 The owner signs in to the backend from the dashboard with the dashboard user's
 password and a TOTP code. OmniLink holds the resulting token in memory for that one
@@ -606,7 +605,7 @@ class Manager:
         exactly the list written, another writer touched the group in that window (its
         change may have been overwritten, or may have replaced ours). That group is
         reported in ``conflict``, never passed over, for the owner to check; so is one
-        whose writes cannot be counted (docs/openbao-phase-5c-plan.md, "Membership sync")."""
+        whose writes cannot be counted."""
         entity = await self._entity(session, backend_name)
         changed, missing, conflict = [], [], []
         for project in sorted(set(projects) | set(needed)):

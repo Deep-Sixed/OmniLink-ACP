@@ -1,6 +1,4 @@
-"""OmniLink Vault, phase 5c.4: operations held for the owner's approval
-(docs/openbao-phase-5c-plan.md "5c.4", docs/openbao-secrets-design.md "Approvals,
-limits and the kill switch").
+"""OmniLink Vault, phase 5c.4: operations held for the owner's approval.
 
 A grant whose ``approval`` is ``writes`` (or ``reads``) holds the operations under it.
 A held operation is recorded once, in the database (``vault_held``), so it survives a
@@ -86,8 +84,7 @@ class Approvals:
         restored to a new path, or one whose key file was lost, gets a new key here, and
         every write still pending or approved was bound under the old one and can never
         match: those entries are expired, with an audit record, so the queue shows the
-        truth. The principal submits the write again and the owner approves it again
-        (docs/openbao-phase-5c-plan.md, "Held operations after a restore").
+        truth. The principal submits the write again and the owner approves it again.
 
         Crash-safe by order. The new key is written to a temporary file; the old entries
         are expired in one committed transaction; only then is the key published under

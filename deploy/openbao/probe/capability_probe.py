@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capability probe for OmniLink Vault (phase 1 of docs/openbao-secrets-design.md).
+"""Capability probe for OmniLink Vault (phase 1).
 
 Checks, against a DISPOSABLE development server of OpenBao or HashiCorp Vault, every
 backend behaviour the design depends on and left to phase 1 to confirm. It writes

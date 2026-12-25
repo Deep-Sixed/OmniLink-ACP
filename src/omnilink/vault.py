@@ -7,8 +7,7 @@ OpenBao or HashiCorp Vault instead of an environment variable or a file::
 
 This module is the only code that talks to the backend at run time. It uses two
 endpoints that both products serve with the same semantics, AppRole login and the
-KV v2 read, and nothing else (docs/openbao-secrets-design.md, "OmniLink
-integration"). Neither product is modified or wrapped.
+KV v2 read, and nothing else. Neither product is modified or wrapped.
 
 Kept here, whatever the caller does:
 

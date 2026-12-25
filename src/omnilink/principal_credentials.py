@@ -1,4 +1,4 @@
-"""Per-principal upstream credentials, static (design: docs/per-principal-credentials-design.md).
+"""Per-principal upstream credentials, static.
 
 An HTTP MCP upstream in ``principal`` credential mode has no credential of its own
 for calls: each OmniLink principal's calls carry that principal's own credential

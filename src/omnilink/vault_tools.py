@@ -1,4 +1,4 @@
-"""OmniLink Vault, phase 5c.3: the vault as MCP tools (docs/openbao-phase-5c-plan.md).
+"""OmniLink Vault, phase 5c.3: the vault as MCP tools.
 
 The secrets API's operations (5c.1) as tools on OmniLink's MCP front, for agents
 without a shell, through the same service: the same grants, the principal's own

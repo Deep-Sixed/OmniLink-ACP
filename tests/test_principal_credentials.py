@@ -1,4 +1,4 @@
-"""Per-principal upstream credentials, static (docs/per-principal-credentials-design.md).
+"""Per-principal upstream credentials, static.
 
 A principal-mode HTTP MCP upstream is called with each principal's own credential,
 never a shared one: a principal without one is refused with nothing sent and does
