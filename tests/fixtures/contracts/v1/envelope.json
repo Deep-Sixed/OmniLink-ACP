@@ -1,0 +1,522 @@
+{
+  "valid": [
+    {
+      "name": "read request without an idempotency key",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      }
+    },
+    {
+      "name": "mutating request with an idempotency key",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3MA",
+        "correlation_id": "corr-wp-m1a",
+        "idempotency_key": "idem-assign-m1a-1",
+        "kind": "assignment.create",
+        "effect": "mutating",
+        "issuer": {
+          "project": "omnilink",
+          "principal_id": "owner"
+        },
+        "issued_at": "2026-12-14T16:02:00.125Z",
+        "epoch": 1,
+        "revision": 0,
+        "payload": {
+          "work_package": "M1-A"
+        }
+      }
+    },
+    {
+      "name": "privileged request with an idempotency key",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3MA",
+        "correlation_id": "corr-wp-m1a",
+        "idempotency_key": "idem-assign-m1a-1",
+        "kind": "grant.issue",
+        "effect": "privileged",
+        "issuer": {
+          "project": "omnilink",
+          "principal_id": "owner"
+        },
+        "issued_at": "2026-12-14T16:02:00.125Z",
+        "epoch": 1,
+        "revision": 0,
+        "payload": {
+          "work_package": "M1-A"
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "mutating without idempotency key",
+      "reason": "idempotency_key is required for mutating requests",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3MA",
+        "correlation_id": "corr-wp-m1a",
+        "kind": "assignment.create",
+        "effect": "mutating",
+        "issuer": {
+          "project": "omnilink",
+          "principal_id": "owner"
+        },
+        "issued_at": "2026-12-14T16:02:00.125Z",
+        "epoch": 1,
+        "revision": 0,
+        "payload": {
+          "work_package": "M1-A"
+        }
+      },
+      "validator": "required"
+    },
+    {
+      "name": "privileged without idempotency key",
+      "reason": "idempotency_key is required for privileged requests",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3MA",
+        "correlation_id": "corr-wp-m1a",
+        "kind": "assignment.create",
+        "effect": "privileged",
+        "issuer": {
+          "project": "omnilink",
+          "principal_id": "owner"
+        },
+        "issued_at": "2026-12-14T16:02:00.125Z",
+        "epoch": 1,
+        "revision": 0,
+        "payload": {
+          "work_package": "M1-A"
+        }
+      },
+      "validator": "required"
+    },
+    {
+      "name": "unknown schema version",
+      "reason": "readers refuse versions they do not know",
+      "at": "schema_version",
+      "instance": {
+        "schema_version": "1.1",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "const"
+    },
+    {
+      "name": "unknown field",
+      "reason": "no field outside the contract",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        },
+        "authority": "admin"
+      },
+      "validator": "additionalProperties"
+    },
+    {
+      "name": "negative epoch",
+      "reason": "epochs start at 0",
+      "at": "epoch",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": -1,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "minimum"
+    },
+    {
+      "name": "timestamp with offset",
+      "reason": "timestamps are UTC with a Z suffix",
+      "at": "issued_at",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T11:01:55-05:00",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "pattern"
+    },
+    {
+      "name": "request id with a space",
+      "reason": "IDs are opaque tokens",
+      "at": "request_id",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req 1",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "pattern"
+    },
+    {
+      "name": "missing correlation id",
+      "reason": "every request is correlated",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "required"
+    },
+    {
+      "name": "unknown effect",
+      "reason": "effect is read, mutating or privileged",
+      "at": "effect",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "write",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "enum"
+    },
+    {
+      "name": "issuer with an unknown project",
+      "reason": "only the three projects issue requests",
+      "at": "issuer/project",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "chatgpt",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "enum"
+    },
+    {
+      "name": "principal id with upper case",
+      "reason": "principal IDs follow OmniLink's rule",
+      "at": "issuer/principal_id",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "Owner"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "pattern"
+    },
+    {
+      "name": "fractional revision",
+      "reason": "revisions are integers",
+      "at": "revision",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 1.5,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      },
+      "validator": "type"
+    },
+    {
+      "name": "payload is not an object",
+      "reason": "the payload is an object",
+      "at": "payload",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": [
+          "x"
+        ]
+      },
+      "validator": "type"
+    },
+    {
+      "name": "impossible calendar date in issued_at",
+      "reason": "timestamps must be valid RFC 3339 calendar dates",
+      "at": "issued_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-02-30T00:00:00Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      }
+    },
+    {
+      "name": "non-leap February 29 in issued_at",
+      "reason": "2026 is not a leap year",
+      "at": "issued_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-02-29T00:00:00Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      }
+    },
+    {
+      "name": "out-of-range month and clock in issued_at",
+      "reason": "month, day, hour, minute and second must be in range",
+      "at": "issued_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-13-45T25:61:61Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      }
+    },
+    {
+      "name": "leap second 60 in issued_at",
+      "reason": "clock seconds must be 00-59",
+      "at": "issued_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-06-30T23:59:60Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      }
+    },
+    {
+      "name": "trailing newline in request_id",
+      "reason": "opaque IDs must reject trailing newlines",
+      "at": "request_id",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9\n",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2026-12-14T16:01:55Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      }
+    },
+    {
+      "name": "hour 24 in issued_at",
+      "reason": "RFC 3339 allows hours 00-23 only",
+      "at": "issued_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "kind": "seat.eligibility_check",
+        "effect": "read",
+        "issuer": {
+          "project": "quorumgit",
+          "principal_id": "quorumgit-dispatcher"
+        },
+        "issued_at": "2024-01-01T24:00:00Z",
+        "epoch": 3,
+        "revision": 41,
+        "payload": {
+          "room": "20",
+          "seat": 0
+        }
+      }
+    }
+  ]
+}

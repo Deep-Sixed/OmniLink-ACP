@@ -1,0 +1,553 @@
+"""The MCP front end on the protocol-neutral core (3a-3b).
+
+Clients still speak MCP to OmniLink exactly as in Phase 2b: the same loopback HTTP
+endpoint, the same bearer tokens, the same ``<namespace>__<tool>`` names. What is
+behind it changed. Every decision is now the core's:
+
+- **Authentication** looks the token's hash up in the registry's principals, so a
+  disabled, expired or mid-rotation principal is refused.
+- **Discovery** lists exactly what the evaluator would allow this caller
+  (``Evaluator.visible``), from the current catalogues.
+- **Invocation** goes through the dispatcher: one audited authorization, input
+  validation, the confirm-at-send boundary, deadlines, cancellation and output
+  validation.
+
+All three refuse every client while the configuration sync is not ready
+(``SyncState``): before the first sync succeeds, and after any sync fails or the
+file becomes unreadable or invalid. The bearer token is verified on every HTTP
+request, so this applies to sessions that were already authenticated as well.
+
+**The send boundary.** Readiness and the caller's credential are checked again
+inside the dispatcher's final audited authorization (``confirm``), so a request
+that was authenticated before the configuration broke, or before its client's
+token was rotated, never reaches the upstream: the token hash the request was
+authenticated with must still be the principal's. A call already handed to the
+upstream is not recalled; its result is returned.
+
+**Names.** A capability is exposed as ``<namespace>__<tool>``. Namespaces cannot
+contain ``_``, so the mapping is injective; it is still checked, and a collision
+hides every tool (fail closed). A capability whose name MCP clients cannot carry
+is not exposed; the runtime refuses to start if any exists, as Phase 2b did.
+
+**Errors.** OmniLink's own errors are the same small set Phase 2b used, and their
+reasons stay in the audit log. An MCP tool error carries the upstream tool's own
+text, after the post-invoke guardrails, as a result would, or ``Upstream returned a
+tool error`` when there is no text to show (see ``mcp_backend``).
+"""
+from __future__ import annotations
+
+import asyncio
+import collections
+import json
+import logging
+import re
+import time
+from typing import Any
+
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AccessToken, TokenVerifier
+from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.providers import Provider
+from fastmcp.tools import Tool
+from fastmcp.tools.tool import ToolResult
+from mcp.types import ContentBlock, TextContent, ToolAnnotations
+from pydantic import PrivateAttr, TypeAdapter
+
+from .auth import MIN_TOKEN_LENGTH, hash_token
+from .capabilities import CapabilityError, parse_capability
+from .config_sync import SyncState
+from .core.adapter import Status
+from .core.dispatch import Denied, Dispatcher
+from .core.oauth import access_current
+from .core.model import Capability
+
+_log = logging.getLogger("omnilink.front")
+_CONTENT = TypeAdapter(list[ContentBlock])
+_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+NOT_READY = "Gateway configuration is not available"
+NOT_PERMITTED = "Tool is not permitted"
+TOOL_ERROR = "Upstream returned a tool error"
+HTTP_ERROR = "Upstream returned HTTP {}"
+GRPC_ERROR = "Upstream returned gRPC status {}"
+FAILED = "Upstream invocation failed"
+
+
+def _caller() -> tuple[str, dict] | None:
+    """The authenticated principal and the credential it was authenticated with: a
+    static client token (``credential: static``) or an OAuth access token (4a,
+    ``credential: oauth``), each identified by its hash."""
+    token = get_access_token()
+    if token is None:
+        return None
+    claims = token.claims or {}
+    principal = claims.get("principal_id")
+    if claims.get("credential") not in ("static", "oauth") or not isinstance(principal, str) \
+            or not isinstance(claims.get("token_sha256"), str):
+        return None
+    return principal, claims
+
+
+def credential_current(conn, principal: str, claims: dict) -> bool:
+    """Whether the credential a request was authenticated with is still this
+    principal's, read on ``conn``: the static token hash is still the principal's,
+    or the OAuth access token, its grant and the principal are all still active."""
+    if claims.get("credential") == "oauth":
+        return access_current(conn, claims["token_sha256"], principal)
+    row = conn.execute("SELECT token_sha256 FROM principals WHERE id = ?", (principal,)).fetchone()
+    return row is not None and row[0] == claims["token_sha256"]
+
+
+def _grpc_streaming(capability: Capability) -> bool:
+    meta = capability.annotations.get("grpc") if capability.capability_id.startswith("grpc:") \
+        and isinstance(capability.annotations, dict) else None
+    return isinstance(meta, dict) and bool(meta.get("server_streaming") or meta.get("client_streaming"))
+
+
+class ExposureError(ValueError):
+    pass
+
+
+def exposure(capabilities: list[Capability]) -> tuple[dict[str, Capability], list[str]]:
+    """The exposed names and the problems: capabilities MCP cannot carry, and
+    collisions (raised: a collision makes the whole mapping untrustworthy)."""
+    names: dict[str, Capability] = {}
+    problems = []
+    for capability in capabilities:
+        if not capability.capability_id.startswith(("mcp:", "rest:", "grpc:")):
+            continue
+        if _grpc_streaming(capability):
+            continue                  # streaming methods are served by the gRPC front end (4d-2), not MCP
+        name = exposed_name(capability)
+        if name is None:
+            problems.append(f"{capability.capability_id}: the name cannot be exposed over MCP")
+            continue
+        if name in names:
+            raise ExposureError(f"{name} is claimed by {names[name].capability_id} and {capability.capability_id}")
+        names[name] = capability
+    return names, problems
+
+
+def exposed_name(capability: Capability) -> str | None:
+    """The MCP name a client sees, or None if the capability cannot be shown over
+    MCP (another protocol, or a name MCP clients cannot carry)."""
+    try:
+        protocol, namespace, name = parse_capability(capability.capability_id)
+    except CapabilityError:
+        return None
+    if protocol in ("rest", "grpc"):
+        # A REST operation (4c) or a unary gRPC method (4d) is shown under the display
+        # name its discovery chose (unique within its upstream, and part of its
+        # revision); never parsed back.
+        meta = capability.annotations.get(protocol) if isinstance(capability.annotations, dict) else None
+        display = meta.get("display") if isinstance(meta, dict) else None
+        if not isinstance(display, str):
+            return None
+        exposed = f"{namespace}__{display}"
+        return exposed if _NAME.fullmatch(exposed) else None
+    exposed = f"{namespace}__{name}"
+    return exposed if protocol == "mcp" and _NAME.fullmatch(exposed) else None
+
+
+def _output_schema(capability: Capability) -> dict | None:
+    # The core stores an MCP output schema wrapped around structuredContent
+    # (mcp_backend._envelope); clients see the upstream's own schema.
+    schema = capability.output_schema
+    if schema is None:
+        return None
+    inner = schema.get("properties", {}).get("structuredContent")
+    return inner if isinstance(inner, dict) else None
+
+
+class CoreTool(Tool):
+    _runtime: Any = PrivateAttr()
+    _capability: str = PrivateAttr()
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        runtime = self._runtime
+        if not runtime.state.ready:
+            raise ToolError(NOT_READY)
+        caller = _caller()
+        if caller is None:
+            raise ToolError(NOT_PERMITTED)
+        principal, claims = caller
+        state = runtime.state
+
+        def at_send(conn) -> str | None:
+            # Runs inside the final audited authorization, immediately before sending.
+            if not state.ready:
+                return "configuration not available"
+            if not credential_current(conn, principal, claims):
+                return "credential changed"
+            return None
+
+        dispatcher: Dispatcher = runtime.dispatcher
+        try:
+            result = await dispatcher.call(principal, self._capability, arguments, check=at_send)
+        except Denied as exc:
+            raise ToolError(NOT_PERMITTED) from exc
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise ToolError(FAILED) from exc
+        if self._capability.startswith("rest:"):
+            return _rest_result(result)
+        if self._capability.startswith("grpc:"):
+            return _grpc_result(result)
+        if result.status == Status.COMPLETED:
+            value = result.value or {}
+            try:
+                content = _CONTENT.validate_python(value.get("content", []))
+            except ValueError as exc:
+                raise ToolError(FAILED) from exc
+            return ToolResult(content=content, structured_content=value.get("structuredContent"))
+        if result.status == Status.FAILED and result.error is not None and result.error.protocol == "mcp" \
+                and result.error.code == "tool_error":
+            # The upstream tool's own text, after the guardrails; the fixed text if it had none.
+            raise ToolError(result.error.message or TOOL_ERROR)
+        raise ToolError(FAILED)
+
+
+def _rest_result(result) -> ToolResult:
+    """A REST call's outcome (4c) as an MCP tool result: the response body as text
+    (JSON, text, or a note for binary bodies) and the whole response as structured
+    content. A non-2xx status is a tool error naming the status only."""
+    if result.status == Status.COMPLETED:
+        value = result.value or {}
+        if "json" in value:
+            text = json.dumps(value["json"], ensure_ascii=False)
+        elif "text" in value:
+            text = value["text"]
+        elif "binary" in value:
+            text = f"Binary response: {value.get('media_type') or 'unknown type'}, {value['binary']['size']} bytes"
+        else:
+            text = f"HTTP {value.get('status')} with no body"
+        return ToolResult(content=[TextContent(type="text", text=text)], structured_content=value)
+    if result.status == Status.FAILED and result.error is not None and result.error.protocol == "rest" \
+            and result.error.code.isdigit():
+        raise ToolError(HTTP_ERROR.format(result.error.code))
+    raise ToolError(FAILED)
+
+
+def _grpc_result(result) -> ToolResult:
+    """A unary gRPC call's outcome (4d) as an MCP tool result: the response message
+    as JSON text and structured content. A status from the server is a tool error
+    naming the status code only."""
+    if result.status == Status.COMPLETED:
+        value = result.value or {}
+        return ToolResult(content=[TextContent(type="text", text=json.dumps(value.get("message", {}),
+                                                                         ensure_ascii=False))],
+                          structured_content=value)
+    if result.status == Status.FAILED and result.error is not None and result.error.protocol == "grpc" \
+            and result.error.code.isupper():
+        raise ToolError(GRPC_ERROR.format(result.error.code))
+    raise ToolError(FAILED)
+
+
+SEARCH_TOOL = "omnilink_search"
+CALL_TOOL = "omnilink_call"
+LISTING_CACHE = 256
+
+
+class SearchTool(Tool):
+    """``search`` profile (5b): find the caller's own tools by words."""
+    _provider: Any = PrivateAttr()
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        from .optimize import MAX_RESULTS, compact_description, compact_schema, search
+        listing = await self._provider._granted()
+        if listing is None:
+            raise ToolError(NOT_PERMITTED)
+        query = arguments.get("query", "")
+        limit = arguments.get("limit", 10)
+        if not isinstance(query, str) or isinstance(limit, bool) or not isinstance(limit, int):
+            raise ToolError(NOT_PERMITTED)
+        limit = max(1, min(limit, MAX_RESULTS))
+        entries = {name: c for name, c in listing}
+        found = search([(name, c.description or "") for name, c in listing], query[:256], limit)
+        tools = [{"name": name, "description": compact_description(self._provider._description(entries[name])),
+                  "input_schema": compact_schema(entries[name].input_schema or {"type": "object"})}
+                 for name in found]
+        result = {"tools": tools}
+        return ToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
+                          structured_content=result)
+
+
+class CallTool(Tool):
+    """``search`` profile (5b): call one of the caller's tools by name, through the
+    same dispatcher path as calling it directly."""
+    _provider: Any = PrivateAttr()
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        name, inner = arguments.get("name"), arguments.get("arguments", {})
+        if not isinstance(name, str) or not isinstance(inner, dict):
+            raise ToolError(NOT_PERMITTED)
+        try:
+            _, names = await self._provider._names()
+        except ExposureError as exc:
+            raise ToolError(NOT_PERMITTED) from exc
+        capability = names.get(name)
+        if capability is None:
+            raise ToolError(NOT_PERMITTED)
+        return await self._provider._tool(capability, name).run(inner)
+
+
+class CoreProvider(Provider):
+    """Tools from the registry's current catalogues, filtered per caller, shown
+    according to the caller's calling profile (5b, ``optimize``)."""
+
+    def __init__(self, runtime: Any):
+        super().__init__()
+        self.runtime = runtime
+        # The optional MCP-to-A2A facade (4b-2), when the operator enabled it.
+        self.facade = {}
+        if getattr(runtime, "a2a_facade", False):
+            from .a2a_facade import facade_tools
+            self.facade = facade_tools(runtime)
+        # 5b caches: the exposed names per policy revision; each caller's visible set
+        # and profile per (principal, revision, credential); built tools per capability
+        # revision and profile. Every grant, catalogue, principal or guardrail change
+        # moves the revision, and the credential is checked again before release.
+        self._names_cache: tuple[int, dict[str, Capability]] | None = None
+        self._visible: collections.OrderedDict[tuple, tuple[frozenset[str], str]] = collections.OrderedDict()
+        self._tools: collections.OrderedDict[tuple, CoreTool] = collections.OrderedDict()
+        self.meta = self._meta_tools()
+        # OmniLink Vault (5c.3): the vault tools, listed per caller (vault_tools.offered_to).
+        from .vault_tools import vault_tools
+        self.vault = vault_tools(runtime)
+
+    def _meta_tools(self) -> dict[str, Tool]:
+        search = SearchTool(name=SEARCH_TOOL, description="Find the tools you may call by words; returns their "
+                            "names, short descriptions and input schemas.",
+                            parameters={"type": "object", "additionalProperties": False,
+                                        "properties": {"query": {"type": "string", "maxLength": 256},
+                                                       "limit": {"type": "integer", "minimum": 1, "maximum": 25}}})
+        call = CallTool(name=CALL_TOOL, description="Call one of your tools by the name omnilink_search returned.",
+                        parameters={"type": "object", "additionalProperties": False, "required": ["name"],
+                                    "properties": {"name": {"type": "string", "maxLength": 64},
+                                                   "arguments": {"type": "object"}}})
+        search._provider = call._provider = self
+        return {SEARCH_TOOL: search, CALL_TOOL: call}
+
+    @staticmethod
+    def _description(capability: Capability) -> str | None:
+        if capability.capability_id.startswith("grpc:"):
+            meta = capability.annotations.get("grpc", {})
+            heading = f"gRPC {meta.get('service')}/{meta.get('method')}"
+            return heading + ("\n\n" + capability.description if capability.description else "")
+        if capability.capability_id.startswith("rest:"):
+            rest = capability.annotations.get("rest", {})
+            heading = f"{rest.get('method')} {rest.get('path')}"
+            return heading + ("\n\n" + capability.description if capability.description else "")
+        return capability.description or None
+
+    def _tool(self, capability: Capability, name: str, compact: bool = False) -> CoreTool:
+        key = (capability.capability_id, capability.revision, name, compact)
+        cached = self._tools.get(key)
+        if cached is not None:
+            self._tools.move_to_end(key)
+            return cached
+        description = self._description(capability)
+        if capability.capability_id.startswith("grpc:"):
+            annotations = None
+        elif capability.capability_id.startswith("rest:"):
+            # REST metadata is OmniLink's own (4c); only the read-only hint is an MCP annotation.
+            annotations = ToolAnnotations(readOnlyHint=bool(capability.annotations.get("readOnlyHint")))
+        else:
+            annotations = ToolAnnotations(**capability.annotations) if capability.annotations else None
+        parameters = capability.input_schema or {"type": "object"}
+        output_schema = _output_schema(capability)
+        if compact:
+            from .optimize import compact_description, compact_schema
+            description = compact_description(description)
+            parameters = compact_schema(parameters)
+            output_schema = compact_schema(output_schema) if output_schema is not None else None
+        tool = CoreTool(name=name, description=description, parameters=parameters,
+                        output_schema=output_schema, annotations=annotations)
+        tool._runtime = self.runtime
+        tool._capability = capability.capability_id
+        self._tools[key] = tool
+        while len(self._tools) > 4 * LISTING_CACHE:
+            self._tools.popitem(last=False)
+        return tool
+
+    def _snapshot(self) -> tuple[int, dict[str, Capability]]:
+        registry = self.runtime.registry
+        with registry.store.snapshot():
+            revision = registry.policy_revision()
+            cached = self._names_cache
+            if cached is not None and cached[0] == revision:
+                return cached
+            names, _ = exposure(registry.all_current_capabilities())
+        self._names_cache = (revision, names)
+        return revision, names
+
+    async def _names(self) -> tuple[int, dict[str, Capability]]:
+        return await asyncio.to_thread(self._snapshot)
+
+    def _decide(self, principal: str, revision: int, token: str) -> tuple[frozenset[str], str]:
+        key = (principal, revision, token)
+        found = self._visible.get(key)
+        if found is not None:
+            self._visible.move_to_end(key)
+            return found
+        visible = frozenset(self.runtime.evaluator.visible(principal))
+        row = self.runtime.registry.get_principal(principal)
+        profile = row["profile"] if row is not None and "profile" in row.keys() else "full"
+        self._visible[key] = (visible, profile)
+        while len(self._visible) > LISTING_CACHE:
+            self._visible.popitem(last=False)
+        return visible, profile
+
+    def _still_valid(self, principal: str, claims: dict, revision: int) -> bool:
+        """The final check before a listing is released, in one read: the policy
+        revision is unchanged, and the credential the request was authenticated with
+        is still this principal's, which is enabled and not expired."""
+        registry = self.runtime.registry
+        with registry.store.snapshot() as conn:
+            if registry.policy_revision() != revision:
+                return False
+            if claims.get("credential") == "oauth":
+                return access_current(conn, claims["token_sha256"], principal)
+            found = registry.principal_for_token(claims["token_sha256"])
+        return found is not None and found[0] == principal
+
+    async def _view(self):
+        """``(principal, profile, [(name, capability)])`` for the caller's granted
+        tools, from one consistent view: the catalogue and the decisions are read
+        under the same policy revision (any catalogue refresh or policy change bumps
+        it), retried if it moved, and nothing is shown if it keeps moving. Before it
+        is released the caller's credential is checked again under that revision,
+        and readiness after the last await, so a view never outlives a token
+        rotation or a configuration failure. None if there is nothing to show."""
+        caller = _caller()
+        if caller is None:
+            return None
+        principal, claims = caller
+        for _ in range(3):
+            if not self.runtime.state.ready:
+                return None
+            try:
+                revision, names = await self._names()
+            except ExposureError:
+                _log.error("Tool names collide; no tools are listed")
+                return None
+            visible, profile = await asyncio.to_thread(self._decide, principal, revision, claims["token_sha256"])
+            valid = await asyncio.to_thread(self._still_valid, principal, claims, revision)
+            if not self.runtime.state.ready:      # after the final await, with nothing awaited after it
+                return None
+            if valid:
+                return principal, profile, [(name, c) for name, c in sorted(names.items())
+                                            if c.capability_id in visible]
+        return None
+
+    async def _granted(self):
+        view = await self._view()
+        return None if view is None else view[2]
+
+    async def _list_tools(self) -> list[Tool]:
+        view = await self._view()
+        if view is None:
+            return []
+        principal, profile, granted = view
+        if profile == "search":
+            tools: list[Tool] = list(self.meta.values()) if granted else []
+        else:
+            tools = [self._tool(c, name, compact=profile == "compact") for name, c in granted]
+        if self.facade:
+            from .a2a_facade import offered_to
+            if await asyncio.to_thread(offered_to, self.runtime, principal) and self.runtime.state.ready:
+                tools += list(self.facade.values())
+        caller = _caller()
+        if caller is not None:
+            from .vault_tools import offered_to as vault_offered
+            if await asyncio.to_thread(vault_offered, self.runtime, *caller) and self.runtime.state.ready:
+                tools += list(self.vault.values())
+        return tools
+
+    async def _get_tool(self, name: str, version: Any = None) -> Tool | None:
+        # A tool hidden from the caller can still be named; the call is then refused
+        # by the dispatcher, as Phase 2b refused it (and a facade tool by the ledger).
+        if name in self.facade:
+            return self.facade[name]
+        if name in self.meta:
+            return self.meta[name]
+        if name in self.vault:
+            return self.vault[name]
+        try:
+            _, names = await self._names()
+        except ExposureError:
+            return None
+        capability = names.get(name)
+        return None if capability is None else self._tool(capability, name)
+
+
+class CoreTokenVerifier(TokenVerifier):
+    """Bearer tokens checked against the registry on every HTTP request."""
+
+    def __init__(self, runtime: Any):
+        super().__init__()
+        self.runtime = runtime
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if not self.runtime.state.ready or not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH:
+            return None
+        # Administrator tokens are never accepted here: they are not principals, and the
+        # database keeps the two kinds of token hash disjoint. The ``omla_`` prefix is
+        # not refused, so a client token chosen before 3b that happens to start with
+        # it keeps working.
+        found = await asyncio.to_thread(self.runtime.registry.principal_for_token, hash_token(token))
+        if found is None:
+            return None
+        principal, expires_at = found
+        expires = int(expires_at.timestamp()) if expires_at else None
+        if expires is not None and expires <= time.time():
+            return None
+        if not self.runtime.state.ready:          # re-checked after the lookup's await
+            return None
+        # A rotation after this lookup is not seen here; what the request can then
+        # learn or do is checked again against the token hash kept below: listings
+        # (``_still_valid``) and calls (the send boundary) refuse a replaced token.
+        # The raw token is deliberately not echoed back into the AccessToken; its hash
+        # is kept so the send boundary can check it is still the principal's.
+        return AccessToken(token="", client_id=principal, scopes=[], expires_at=expires,
+                           claims={"credential": "static", "principal_id": principal,
+                                   "token_sha256": hash_token(token)})
+
+
+def health_routes(runtime: Any) -> list:
+    """Liveness and readiness (5c-1), unauthenticated and minimal: ``/healthz`` is 200
+    while the process serves; ``/readyz`` is 200 only while the configuration is
+    applied and current (the data plane serves), else 503. Neither says why; the
+    management API's ``/health`` carries the error code for administrators."""
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    async def healthz(request):
+        return JSONResponse({"status": "alive"}, headers={"Cache-Control": "no-store"})
+
+    async def readyz(request):
+        ready = bool(runtime.state.ready and runtime.store is not None)
+        return JSONResponse({"ready": ready}, status_code=200 if ready else 503, headers={"Cache-Control": "no-store"})
+
+    return [Route("/healthz", healthz, methods=["GET"]), Route("/readyz", readyz, methods=["GET"])]
+
+
+def build_front(runtime: Any) -> FastMCP:
+    verifier = CoreTokenVerifier(runtime)
+    server = FastMCP("OmniLink", auth=verifier, providers=[CoreProvider(runtime)])
+
+    async def caller(token: str):
+        # The A2A endpoints (4b-2) on this listener take the same client tokens.
+        from .a2a_front import Caller
+        found = await verifier.verify_token(token)
+        return None if found is None else Caller(found.claims["principal_id"], dict(found.claims))
+
+    from .a2a_front import routes as a2a_routes
+    from .rest_front import routes as rest_routes
+    server._additional_http_routes.extend(a2a_routes(runtime, caller))
+    # The REST proxy (4c-2) on this listener takes the same client tokens.
+    server._additional_http_routes.extend(rest_routes(runtime, caller))
+    server._additional_http_routes.extend(health_routes(runtime))
+    return server

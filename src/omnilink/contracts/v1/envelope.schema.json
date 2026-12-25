@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:omnilink:contracts:v1:envelope",
+  "title": "Request envelope",
+  "description": "Wraps every request between OmniLink, QuorumGit and ContextBridge. The payload's own schema is chosen by `kind`; the envelope never carries authority by itself.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "correlation_id",
+    "kind",
+    "effect",
+    "issuer",
+    "issued_at",
+    "epoch",
+    "revision",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "#/$defs/schema_version"
+    },
+    "request_id": {
+      "$ref": "#/$defs/opaque_id",
+      "description": "Unique to this request."
+    },
+    "correlation_id": {
+      "$ref": "#/$defs/opaque_id",
+      "description": "Shared by every request, in every project, that belongs to one logical operation."
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/opaque_id",
+      "description": "Required for mutating and privileged requests. A repeat with the same key and a different payload is refused (idempotency_conflict)."
+    },
+    "kind": {
+      "$ref": "#/$defs/kind"
+    },
+    "effect": {
+      "enum": [
+        "read",
+        "mutating",
+        "privileged"
+      ],
+      "description": "Declared effect. Only verified side-effect-free reads may omit an idempotency key."
+    },
+    "issuer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "principal_id"
+      ],
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/project"
+        },
+        "principal_id": {
+          "$ref": "#/$defs/principal_id"
+        }
+      }
+    },
+    "issued_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "epoch": {
+      "$ref": "#/$defs/counter",
+      "description": "Fencing epoch the issuer holds. A receiver that has seen a higher epoch for the same resource refuses the request (stale_epoch)."
+    },
+    "revision": {
+      "$ref": "#/$defs/counter",
+      "description": "Revision of the record or policy the request was decided against. A mismatch is refused (stale_revision), never silently rebased."
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "if": {
+    "properties": {
+      "effect": {
+        "enum": [
+          "mutating",
+          "privileged"
+        ]
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "idempotency_key"
+    ]
+  },
+  "$defs": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Contract version. Readers reject any version they do not know."
+    },
+    "opaque_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?!\\n)",
+      "description": "Opaque, immutable, never-reused identifier. Carries no meaning."
+    },
+    "principal_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,63}$(?!\\n)",
+      "description": "An OmniLink principal ID (identifiers.PRINCIPAL_ID)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?Z$(?!\\n)",
+      "description": "UTC, RFC 3339 (hours 00-23), with a Z suffix. Validators must enforce date-time format semantics."
+    },
+    "counter": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "project": {
+      "enum": [
+        "omnilink",
+        "quorumgit",
+        "contextbridge"
+      ]
+    },
+    "kind": {
+      "type": "string",
+      "pattern": "^[a-z][a-z_]*(\\.[a-z_]+)+$(?!\\n)",
+      "maxLength": 128,
+      "description": "Dotted lower-case kind, as OmniLink audit event kinds."
+    }
+  }
+}

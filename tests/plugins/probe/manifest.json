@@ -1,0 +1,2 @@
+{"name": "probe", "version": "1", "requested_permissions": ["hook:pre_invoke", "hook:validate", "egress"],
+ "entry": "plugin.py"}

@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling==1.30.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omnilink-acp"
+version = "0.1.0a1"
+description = "OmniLink ACP — self-hosted Agent Control Plane for MCP, A2A, REST and gRPC"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+# a2a-sdk: the A2A client transport, used only inside the A2A adapter (4b).
+# grpcio and grpcio-reflection: the gRPC client, used only inside the gRPC adapter (4d).
+# PyYAML: OpenAPI documents (4c), read with a restricted safe loader.
+# uvicorn: pinned for ssl_context_factory, which serves the listeners' TLS 1.3 context (5c-2).
+# httpx: the vault adapter's client (OmniLink Vault phase 5). Already installed through the
+# pinned MCP stack; declared directly, at the same version, so it is not a new package.
+dependencies = ["fastmcp==3.4.11", "mcp==1.30.0", "uvicorn==0.54.0", "jsonschema==4.26.0", "a2a-sdk==1.3.1",
+                "grpcio==1.85.4", "grpcio-reflection==1.85.4", "PyYAML==6.0.4", "httpx==0.29.0"]
+
+[project.optional-dependencies]
+# The A2A test agent is a real a2a-sdk server. The 4e tests run a real ContextBridge,
+# pinned to one commit and used unchanged (test only; OmniLink never imports it).
+test = ["pytest==9.2.0", "pytest-asyncio==1.5.0", "pytest-xdist==3.9.0", "a2a-sdk[http-server]==1.3.1",
+        "contextbridge @ git+https://github.com/Deep-Sixed/contextbridge@f35cf351f273d1d8d46e473179e8cc8a228f9ee1"]
+# The dashboard's functional tests drive a real browser (Phase 3c).
+browser = ["playwright==1.63.0"]
+
+[project.scripts]
+omnilink = "omnilink.cli:main"
+omnilink-admin = "omnilink.admin:main"
+# OmniLink Vault (5c.2): the temporary compatibility wrapper for scripts that call jarvis-secret.
+jarvis-secret = "omnilink.vault_cli:jarvis_entry"
+
+[tool.hatch.metadata]
+# The pinned ContextBridge test dependency is a git reference.
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omnilink"]
+
+# The source distribution carries what builds and tests OmniLink ACP, never the
+# recovered historical reference (legacy/), which the MIT licence does not cover.
+# CI checks both artifacts' contents.
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "docs", "LICENSE", "README.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# A hung test dumps every thread's stack (diagnostics for intermittent hangs).
+faulthandler_timeout = 120
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+# A subprocess transport outliving its event loop means leaked upstream pipes.
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]

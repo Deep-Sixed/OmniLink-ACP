@@ -1,0 +1,171 @@
+name: gateway
+on:
+  push:
+    branches: [main]          # a branch with a pull request is tested by the pull_request event
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: gateway-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('main-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test-local:
+    name: test-local (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: python -m pip install '.[test,browser]'
+      - name: Hosted runner setup (bubblewrap, user namespaces, browser libraries)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          python -m playwright install-deps chromium
+      - run: python -m playwright install chromium
+      - name: Runner prerequisites (bubblewrap, prlimit)
+        run: |
+          command -v bwrap >/dev/null || { echo "::error::bubblewrap is not installed on this runner (apt install bubblewrap)"; exit 1; }
+          command -v prlimit >/dev/null || { echo "::error::prlimit is not installed on this runner (apt install util-linux)"; exit 1; }
+          bwrap --unshare-all --die-with-parent --ro-bind / / true || { echo "::error::bubblewrap cannot create namespaces here: the runner's user needs unprivileged user namespaces"; exit 1; }
+      - name: Vault backends (OpenBao 2.7.3, HashiCorp Vault 2.2.2)
+        env:
+          OPENBAO_URL: https://github.com/openbao/openbao/releases/download/v2.7.3/openbao_2.7.3_linux_amd64.tar.gz
+          OPENBAO_SHA256: 131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd
+          VAULT_URL: https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip
+          VAULT_SHA256: 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4
+        run: |
+          cache="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/omnilink-vault"
+          bin="$RUNNER_TEMP/vault-binaries"
+          mkdir -p "$cache" "$bin"
+          fetch() {        # url sha256 file
+            if ! echo "$2  $cache/$3" | sha256sum -c --status - 2>/dev/null; then
+              curl -fsSL --retry 3 -o "$cache/$3.part" "$1"
+              echo "$2  $cache/$3.part" | sha256sum -c - || { echo "::error::$3 does not match its published SHA-256"; exit 1; }
+              mv "$cache/$3.part" "$cache/$3"
+            fi
+            echo "$2  $cache/$3" | sha256sum -c -
+          }
+          fetch "$OPENBAO_URL" "$OPENBAO_SHA256" openbao_2.7.3_linux_amd64.tar.gz
+          fetch "$VAULT_URL" "$VAULT_SHA256" vault_2.2.2_linux_amd64.zip
+          tar -xzf "$cache/openbao_2.7.3_linux_amd64.tar.gz" -C "$bin" bao
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract('vault', sys.argv[2])" \
+            "$cache/vault_2.2.2_linux_amd64.zip" "$bin"
+          chmod 0755 "$bin/bao" "$bin/vault"
+          "$bin/bao" version && "$bin/vault" version
+          echo "OMNILINK_VAULT_BINARIES=$bin" >> "$GITHUB_ENV"
+      - name: Run sandbox and browser tests
+        run: |
+          python -m pytest -q \
+            tests/test_plugins.py \
+            tests/test_stdio_sandbox.py \
+            tests/test_dashboard.py \
+            tests/test_delegation_admin.py \
+            tests/test_display_names.py \
+            tests/test_vault_dashboard.py
+        env:
+          OMNILINK_REQUIRE_BROWSER: '1'     # the dashboard's browser tests must run, never skip
+          OMNILINK_REQUIRE_SANDBOX: '1'     # the plugin and stdio sandbox tests (6a.1) must run
+          OMNILINK_REQUIRE_VAULT: '1'       # vault dashboard tests against both backends must run
+
+  test-core:
+    name: test-core (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: python -m pip install '.[test]' build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix tests/interop --ignore-scripts --no-audit --no-fund
+      - name: Runner prerequisites (Node 22)
+        run: |
+          node --version | grep -q '^v22\.' || { echo "::error::Node 22 is needed for the cross-SDK tests (actions/setup-node)"; exit 1; }
+      - run: python -m build
+      - name: Distribution contents
+        run: |
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          wheel, = glob.glob('dist/*.whl')
+          sdist, = glob.glob('dist/*.tar.gz')
+          names = zipfile.ZipFile(wheel).namelist()
+          stray = [n for n in names if not n.startswith(('omnilink/', 'omnilink_acp-'))]
+          assert not stray, f'unexpected files in the wheel: {stray}'
+          assert any(n.endswith('licenses/LICENSE') for n in names), 'the wheel lacks LICENSE'
+          members = [m.split('/', 1)[1] for m in tarfile.open(sdist).getnames() if '/' in m]
+          legacy = [m for m in members if m.startswith('legacy')]
+          assert not legacy, f'legacy/ is in the sdist: {legacy[:5]}'
+          assert 'LICENSE' in members, 'the sdist lacks LICENSE'
+          print(f'wheel: {len(names)} files; sdist: {len(members)} entries; no legacy/')
+          PY
+      - run: omnilink --help
+      - name: Vault backends (OpenBao 2.7.3, HashiCorp Vault 2.2.2)
+        env:
+          OPENBAO_URL: https://github.com/openbao/openbao/releases/download/v2.7.3/openbao_2.7.3_linux_amd64.tar.gz
+          OPENBAO_SHA256: 131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd
+          VAULT_URL: https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip
+          VAULT_SHA256: 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4
+        run: |
+          cache="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/omnilink-vault"
+          bin="$RUNNER_TEMP/vault-binaries"
+          mkdir -p "$cache" "$bin"
+          fetch() {        # url sha256 file
+            if ! echo "$2  $cache/$3" | sha256sum -c --status - 2>/dev/null; then
+              curl -fsSL --retry 3 -o "$cache/$3.part" "$1"
+              echo "$2  $cache/$3.part" | sha256sum -c - || { echo "::error::$3 does not match its published SHA-256"; exit 1; }
+              mv "$cache/$3.part" "$cache/$3"
+            fi
+            echo "$2  $cache/$3" | sha256sum -c -
+          }
+          fetch "$OPENBAO_URL" "$OPENBAO_SHA256" openbao_2.7.3_linux_amd64.tar.gz
+          fetch "$VAULT_URL" "$VAULT_SHA256" vault_2.2.2_linux_amd64.zip
+          tar -xzf "$cache/openbao_2.7.3_linux_amd64.tar.gz" -C "$bin" bao
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract('vault', sys.argv[2])" \
+            "$cache/vault_2.2.2_linux_amd64.zip" "$bin"
+          chmod 0755 "$bin/bao" "$bin/vault"
+          "$bin/bao" version && "$bin/vault" version
+          echo "OMNILINK_VAULT_BINARIES=$bin" >> "$GITHUB_ENV"
+      - name: Run core, vault and cross-SDK interop tests
+        run: |
+          xdist=()
+          if [ "$(nproc)" -ge 8 ]; then
+            xdist=(-n 4 --dist=loadfile)
+          fi
+          python -m pytest -q "${xdist[@]}" \
+            --ignore=tests/test_plugins.py \
+            --ignore=tests/test_stdio_sandbox.py \
+            --ignore=tests/test_dashboard.py \
+            --ignore=tests/test_delegation_admin.py \
+            --ignore=tests/test_display_names.py \
+            --ignore=tests/test_vault_dashboard.py
+        env:
+          OMNILINK_REQUIRE_BROWSER: '1'
+          OMNILINK_REQUIRE_INTEROP: '1'
+          OMNILINK_REQUIRE_SANDBOX: '1'
+          OMNILINK_REQUIRE_VAULT: '1'

@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:omnilink:contracts:v1:error",
+  "title": "Error",
+  "description": "Every refusal or failure across the three projects. `code` fixes `category` and `retry`; a receiver acts on `retry`, never on `message`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "code",
+    "category",
+    "retry",
+    "request_id",
+    "correlation_id",
+    "message"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "#/$defs/schema_version"
+    },
+    "code": {
+      "enum": [
+        "unauthenticated",
+        "denied",
+        "replay_detected",
+        "authority_compromised",
+        "invalid_request",
+        "unsupported_version",
+        "not_found",
+        "idempotency_conflict",
+        "stale_revision",
+        "stale_epoch",
+        "stale_fence",
+        "session_lost",
+        "ineligible",
+        "instruction_leak",
+        "quota_exhausted",
+        "rate_limited",
+        "unavailable",
+        "audit_unavailable",
+        "invocation_failed",
+        "adapter_timeout",
+        "outcome_uncertain",
+        "internal"
+      ]
+    },
+    "category": {
+      "enum": [
+        "authority",
+        "availability",
+        "capacity",
+        "concurrency",
+        "eligibility",
+        "internal",
+        "outcome",
+        "request"
+      ]
+    },
+    "retry": {
+      "enum": [
+        "never",
+        "after_change",
+        "after_backoff",
+        "after_reconciliation"
+      ]
+    },
+    "request_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/opaque_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Null only when the request could not be parsed far enough to read it."
+    },
+    "correlation_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/opaque_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 500,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)",
+      "description": "For people. Single-line text without ASCII/Unicode controls or line breaks. Never secrets, tokens, arguments or payloads."
+    },
+    "details": {
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,63}$(?!\\n)"
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "integer",
+          "boolean",
+          "null"
+        ],
+        "maxLength": 200,
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)",
+        "minimum": -9223372036854775807,
+        "maximum": 9223372036854775807
+      },
+      "description": "Bounded scalars only, matching OmniLink audit detail bounds (-(2^63-1) .. 2^63-1 for integers; single-line strings without controls)."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "code": {
+          "const": "unauthenticated"
+        },
+        "category": {
+          "const": "authority"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "denied"
+        },
+        "category": {
+          "const": "authority"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "replay_detected"
+        },
+        "category": {
+          "const": "authority"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "authority_compromised"
+        },
+        "category": {
+          "const": "authority"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "invalid_request"
+        },
+        "category": {
+          "const": "request"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "unsupported_version"
+        },
+        "category": {
+          "const": "request"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "not_found"
+        },
+        "category": {
+          "const": "request"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "idempotency_conflict"
+        },
+        "category": {
+          "const": "request"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "stale_revision"
+        },
+        "category": {
+          "const": "concurrency"
+        },
+        "retry": {
+          "const": "after_change"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "stale_epoch"
+        },
+        "category": {
+          "const": "concurrency"
+        },
+        "retry": {
+          "const": "after_change"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "stale_fence"
+        },
+        "category": {
+          "const": "concurrency"
+        },
+        "retry": {
+          "const": "after_change"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "session_lost"
+        },
+        "category": {
+          "const": "concurrency"
+        },
+        "retry": {
+          "const": "after_change"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "ineligible"
+        },
+        "category": {
+          "const": "eligibility"
+        },
+        "retry": {
+          "const": "after_change"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "instruction_leak"
+        },
+        "category": {
+          "const": "eligibility"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "quota_exhausted"
+        },
+        "category": {
+          "const": "capacity"
+        },
+        "retry": {
+          "const": "after_change"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "rate_limited"
+        },
+        "category": {
+          "const": "capacity"
+        },
+        "retry": {
+          "const": "after_backoff"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "unavailable"
+        },
+        "category": {
+          "const": "availability"
+        },
+        "retry": {
+          "const": "after_backoff"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "audit_unavailable"
+        },
+        "category": {
+          "const": "availability"
+        },
+        "retry": {
+          "const": "after_change"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "invocation_failed"
+        },
+        "category": {
+          "const": "availability"
+        },
+        "retry": {
+          "const": "after_backoff"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "adapter_timeout"
+        },
+        "category": {
+          "const": "availability"
+        },
+        "retry": {
+          "const": "after_backoff"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "outcome_uncertain"
+        },
+        "category": {
+          "const": "outcome"
+        },
+        "retry": {
+          "const": "after_reconciliation"
+        }
+      }
+    },
+    {
+      "properties": {
+        "code": {
+          "const": "internal"
+        },
+        "category": {
+          "const": "internal"
+        },
+        "retry": {
+          "const": "never"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Contract version. Readers reject any version they do not know."
+    },
+    "opaque_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?!\\n)",
+      "description": "Opaque, immutable, never-reused identifier. Carries no meaning."
+    }
+  }
+}

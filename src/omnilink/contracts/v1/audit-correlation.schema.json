@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:omnilink:contracts:v1:audit-correlation",
+  "title": "Audit correlation record",
+  "description": "The metadata each project's own audit log carries so that events about one operation can be correlated across projects without merging the logs (boundary B-5). Never payloads, arguments, results, message bodies or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project",
+    "event_id",
+    "at",
+    "kind",
+    "correlation_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "#/$defs/schema_version"
+    },
+    "project": {
+      "$ref": "#/$defs/project"
+    },
+    "event_id": {
+      "$ref": "#/$defs/opaque_id",
+      "description": "The event's ID in its own project's log."
+    },
+    "at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "kind": {
+      "$ref": "#/$defs/kind"
+    },
+    "correlation_id": {
+      "$ref": "#/$defs/opaque_id"
+    },
+    "request_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/opaque_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "principal_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/principal_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "allow",
+        "deny",
+        null
+      ]
+    },
+    "epoch": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/counter"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revision": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/counter"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opaque references to the records the event concerns.",
+      "properties": {
+        "work_package": {
+          "type": "string",
+          "pattern": "^M[0-9]+-[A-Z]$(?!\\n)"
+        },
+        "room_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "assignment_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "grant_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "task_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "device_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "artifact_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Contract version. Readers reject any version they do not know."
+    },
+    "opaque_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?!\\n)",
+      "description": "Opaque, immutable, never-reused identifier. Carries no meaning."
+    },
+    "principal_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,63}$(?!\\n)",
+      "description": "An OmniLink principal ID (identifiers.PRINCIPAL_ID)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?Z$(?!\\n)",
+      "description": "UTC, RFC 3339 (hours 00-23), with a Z suffix. Validators must enforce date-time format semantics."
+    },
+    "counter": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "project": {
+      "enum": [
+        "omnilink",
+        "quorumgit",
+        "contextbridge"
+      ]
+    },
+    "kind": {
+      "type": "string",
+      "pattern": "^[a-z][a-z_]*(\\.[a-z_]+)+$(?!\\n)",
+      "maxLength": 128,
+      "description": "Dotted lower-case kind, as OmniLink audit event kinds."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$(?!\\n)"
+    }
+  }
+}

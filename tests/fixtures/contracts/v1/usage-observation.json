@@ -1,0 +1,914 @@
+{
+  "valid": [
+    {
+      "name": "alert 1: weekly limit exhausted, read from the session record",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      }
+    },
+    {
+      "name": "token telemetry with verified cumulative counters",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 18432
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      }
+    },
+    {
+      "name": "estimate with unknown counter semantics",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-agy-t3",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "estimate",
+          "adapter": "antigravity",
+          "cli_version": null
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "unknown",
+            "semantics_verified": false,
+            "scope": "turn",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "estimated",
+            "value": 1200
+          },
+          "output": {
+            "status": "unavailable",
+            "value": null
+          },
+          "cache_read": {
+            "status": "unavailable",
+            "value": null
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      }
+    },
+    {
+      "name": "quota observation with fractional credits",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-copilot-q1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "monthly",
+          "state": "available",
+          "used": {
+            "status": "observed",
+            "value": 14.25
+          },
+          "limit": {
+            "status": "observed",
+            "value": 100.0
+          },
+          "resets_at": "2027-01-01T00:00:00Z"
+        }
+      }
+    },
+    {
+      "name": "point-in-time gauge token reading",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-gauge-t1",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "gauge",
+            "semantics_verified": true,
+            "scope": "turn",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 42000
+          },
+          "output": {
+            "status": "unavailable",
+            "value": null
+          },
+          "cache_read": {
+            "status": "unavailable",
+            "value": null
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unavailable value with a number",
+      "reason": "unavailable values are null",
+      "at": "tokens/output/value",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 18432
+          },
+          "output": {
+            "status": "unavailable",
+            "value": 5
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      },
+      "validator": "type"
+    },
+    {
+      "name": "observed value without a number",
+      "reason": "observed values carry a number",
+      "at": "tokens/input/value",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": null
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      },
+      "validator": "type"
+    },
+    {
+      "name": "negative counter",
+      "reason": "counters are never negative",
+      "at": "tokens/input/value",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": -1
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      },
+      "validator": "minimum"
+    },
+    {
+      "name": "unknown semantics marked verified",
+      "reason": "unknown semantics cannot be verified",
+      "at": "tokens/counter/semantics_verified",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-agy-t3",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "estimate",
+          "adapter": "antigravity",
+          "cli_version": null
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "unknown",
+            "semantics_verified": true,
+            "scope": "turn",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "estimated",
+            "value": 1200
+          },
+          "output": {
+            "status": "unavailable",
+            "value": null
+          },
+          "cache_read": {
+            "status": "unavailable",
+            "value": null
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      },
+      "validator": "const"
+    },
+    {
+      "name": "quota without expiry",
+      "reason": "quota evidence always expires",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      },
+      "validator": "required"
+    },
+    {
+      "name": "quota carrying token telemetry",
+      "reason": "quota observations and token telemetry are separate",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        },
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 18432
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      },
+      "validator": "not"
+    },
+    {
+      "name": "tokens carrying a quota",
+      "reason": "quota observations and token telemetry are separate",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 18432
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        },
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      },
+      "validator": "not"
+    },
+    {
+      "name": "unknown window",
+      "reason": "windows are a closed set",
+      "at": "quota/window",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "fortnightly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      },
+      "validator": "enum"
+    },
+    {
+      "name": "unknown source method",
+      "reason": "the method says how the value was obtained",
+      "at": "source/method",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "guess",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      },
+      "validator": "enum"
+    },
+    {
+      "name": "missing cli version",
+      "reason": "cli_version is null when unknown, never omitted",
+      "at": "source",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      },
+      "validator": "required"
+    },
+    {
+      "name": "value missing its status",
+      "reason": "every value is labelled",
+      "at": "tokens/input",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "value": 3
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      },
+      "validator": "required"
+    },
+    {
+      "name": "fractional token count",
+      "reason": "token counts are non-negative integers",
+      "at": "tokens/input/value",
+      "validator": "type",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 1.5
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      }
+    },
+    {
+      "name": "unbounded token count",
+      "reason": "token counts are bounded at 2^63 - 1",
+      "at": "tokens/input/value",
+      "validator": "maximum",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 9223372036854775808
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      }
+    },
+    {
+      "name": "unbounded quota value",
+      "reason": "quota quantities are bounded at 2^63 - 1",
+      "at": "quota/used/value",
+      "validator": "maximum",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "observed",
+            "value": 1e+30
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      }
+    },
+    {
+      "name": "impossible calendar date in observed_at",
+      "reason": "timestamps must be valid RFC 3339 calendar dates",
+      "at": "observed_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-02-30T00:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 18432
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      }
+    },
+    {
+      "name": "out-of-range clock in expires_at",
+      "reason": "quota expiry timestamps must have valid clock ranges",
+      "at": "expires_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2026-12-14T02:18:02.869Z",
+        "expires_at": "2026-12-01T25:61:61Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      }
+    },
+    {
+      "name": "trailing newline in observation_id",
+      "reason": "opaque IDs must reject trailing newlines",
+      "at": "observation_id",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-codex-t2\n",
+        "provider_account_id": "acct-codex-desktop",
+        "observed_at": "2026-12-14T16:02:11Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "cli_report",
+          "adapter": "codex",
+          "cli_version": "0.177.4"
+        },
+        "kind": "tokens",
+        "tokens": {
+          "counter": {
+            "semantics": "cumulative",
+            "semantics_verified": true,
+            "scope": "session",
+            "reset_detected": false
+          },
+          "input": {
+            "status": "observed",
+            "value": 18432
+          },
+          "output": {
+            "status": "observed",
+            "value": 211
+          },
+          "cache_read": {
+            "status": "observed",
+            "value": 15360
+          },
+          "cache_write": {
+            "status": "unavailable",
+            "value": null
+          }
+        }
+      }
+    },
+    {
+      "name": "hour 24 in observed_at",
+      "reason": "RFC 3339 allows hours 00-23 only",
+      "at": "observed_at",
+      "validator": "format",
+      "instance": {
+        "schema_version": "1.0",
+        "observation_id": "obs-qg-alert1",
+        "provider_account_id": "acct-claude-desktop",
+        "observed_at": "2024-01-01T24:00:00Z",
+        "expires_at": "2026-12-15T15:00:00Z",
+        "source": {
+          "project": "quorumgit",
+          "method": "session_record",
+          "adapter": "claude-code",
+          "cli_version": "2.1.332"
+        },
+        "kind": "quota",
+        "quota": {
+          "window": "weekly",
+          "state": "exhausted",
+          "used": {
+            "status": "unavailable",
+            "value": null
+          },
+          "limit": {
+            "status": "unavailable",
+            "value": null
+          },
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      }
+    }
+  ]
+}

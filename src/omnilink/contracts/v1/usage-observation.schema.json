@@ -1,0 +1,367 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:omnilink:contracts:v1:usage-observation",
+  "title": "Usage observation",
+  "description": "One observation of an account's usage. Quota observations and token telemetry are separate kinds and are never derived from each other.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "observation_id",
+    "provider_account_id",
+    "observed_at",
+    "source",
+    "kind"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "#/$defs/schema_version"
+    },
+    "observation_id": {
+      "$ref": "#/$defs/opaque_id"
+    },
+    "provider_account_id": {
+      "$ref": "#/$defs/opaque_id"
+    },
+    "observed_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "expires_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "method",
+        "adapter",
+        "cli_version"
+      ],
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/project"
+        },
+        "method": {
+          "enum": [
+            "provider_api",
+            "cli_report",
+            "session_record",
+            "estimate"
+          ]
+        },
+        "adapter": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,63}$(?!\\n)"
+        },
+        "cli_version": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9A-Za-z.+-]+$(?!\\n)"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "kind": {
+      "enum": [
+        "quota",
+        "tokens"
+      ]
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "window",
+        "state",
+        "used",
+        "limit",
+        "resets_at"
+      ],
+      "properties": {
+        "window": {
+          "enum": [
+            "session",
+            "five_hour",
+            "daily",
+            "weekly",
+            "monthly",
+            "unknown"
+          ]
+        },
+        "state": {
+          "enum": [
+            "available",
+            "exhausted",
+            "unknown"
+          ]
+        },
+        "used": {
+          "$ref": "#/$defs/value"
+        },
+        "limit": {
+          "$ref": "#/$defs/value"
+        },
+        "resets_at": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "tokens": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "counter",
+        "input",
+        "output",
+        "cache_read",
+        "cache_write"
+      ],
+      "properties": {
+        "counter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "semantics",
+            "semantics_verified",
+            "scope",
+            "reset_detected"
+          ],
+          "properties": {
+            "semantics": {
+              "enum": [
+                "cumulative",
+                "delta",
+                "gauge",
+                "unknown"
+              ]
+            },
+            "semantics_verified": {
+              "type": "boolean"
+            },
+            "scope": {
+              "enum": [
+                "turn",
+                "session",
+                "account"
+              ]
+            },
+            "reset_detected": {
+              "type": "boolean"
+            }
+          },
+          "if": {
+            "properties": {
+              "semantics": {
+                "const": "unknown"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "semantics_verified": {
+                "const": false
+              }
+            }
+          }
+        },
+        "input": {
+          "$ref": "#/$defs/token_count"
+        },
+        "output": {
+          "$ref": "#/$defs/token_count"
+        },
+        "cache_read": {
+          "$ref": "#/$defs/token_count"
+        },
+        "cache_write": {
+          "$ref": "#/$defs/token_count"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "quota"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "quota",
+          "expires_at"
+        ],
+        "not": {
+          "required": [
+            "tokens"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "tokens"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "tokens"
+        ],
+        "not": {
+          "required": [
+            "quota"
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Contract version. Readers reject any version they do not know."
+    },
+    "opaque_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?!\\n)",
+      "description": "Opaque, immutable, never-reused identifier. Carries no meaning."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?Z$(?!\\n)",
+      "description": "UTC, RFC 3339 (hours 00-23), with a Z suffix. Validators must enforce date-time format semantics."
+    },
+    "project": {
+      "enum": [
+        "omnilink",
+        "quorumgit",
+        "contextbridge"
+      ]
+    },
+    "token_count": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "value"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "observed",
+            "estimated",
+            "unavailable"
+          ]
+        },
+        "value": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "unavailable"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "value": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "value": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          }
+        }
+      },
+      "description": "A labelled non-negative integer token count (bounded at 2^63-1). Unknown is `unavailable` with a null value."
+    },
+    "value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "value"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "observed",
+            "estimated",
+            "unavailable"
+          ]
+        },
+        "value": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "unavailable"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "value": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "value": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          }
+        }
+      },
+      "description": "A labelled quota quantity (may be fractional, e.g. credits or percentages; bounded at 2^63-1). Unknown is `unavailable` with a null value."
+    }
+  }
+}

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>OmniLink Control Plane</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div id="app" class="app signed-out">
+  <aside id="side" class="side" hidden>
+    <div class="brand">
+      <div class="mark" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+      <div class="brand-name"><b>OmniLink</b><small>Control plane</small></div>
+    </div>
+    <div class="instance">
+      <div><div class="kicker">Instance</div><div class="value">loopback</div></div>
+      <div><div class="kicker">Mode</div><div class="value" id="side-mode">—</div></div>
+    </div>
+    <nav id="nav" class="nav" aria-label="Views"></nav>
+    <div id="who" class="who"></div>
+  </aside>
+  <div class="page">
+    <header id="head" class="head" hidden>
+      <div class="head-title"><div class="kicker" id="view-kicker"></div><h1 id="view-title"></h1></div>
+      <div class="read-at" id="read-at"></div>
+    </header>
+    <div id="strip" class="strip" hidden></div>
+    <div id="banner" class="banner" hidden></div>
+    <div id="fileband" class="fileband" hidden></div>
+    <main id="main" class="content">
+      <noscript>The OmniLink dashboard needs JavaScript.</noscript>
+    </main>
+    <footer class="foot">Loopback management console. Every action goes through the authenticated management API and is audited. OmniLink governs and routes; it never executes the agents or tools behind it.</footer>
+  </div>
+</div>
+<div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+<div id="dialog-root"></div>
+</body>
+</html>

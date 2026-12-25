@@ -1,0 +1,463 @@
+{
+  "valid": [
+    {
+      "name": "denied",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "policy_revision": 41
+        }
+      }
+    },
+    {
+      "name": "outcome uncertain",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "outcome_uncertain",
+        "category": "outcome",
+        "retry": "after_reconciliation",
+        "request_id": "req-01HZX3MA",
+        "correlation_id": "corr-wp-m1a",
+        "message": "The upstream did not confirm the write before the connection closed."
+      }
+    },
+    {
+      "name": "unparseable request",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "invalid_request",
+        "category": "request",
+        "retry": "never",
+        "request_id": null,
+        "correlation_id": null,
+        "message": "The request is not JSON."
+      }
+    },
+    {
+      "name": "quota exhausted",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "quota_exhausted",
+        "category": "capacity",
+        "retry": "after_change",
+        "request_id": "req-q1",
+        "correlation_id": "corr-q1",
+        "message": "Weekly limit reached.",
+        "details": {
+          "window": "weekly",
+          "resets_at": "2026-12-15T15:00:00Z"
+        }
+      }
+    },
+    {
+      "name": "stale fence with boundary integer details",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "stale_fence",
+        "category": "concurrency",
+        "retry": "after_change",
+        "request_id": "req-fence-1",
+        "correlation_id": "corr-fence-1",
+        "message": "The execution lease fence is no longer held.",
+        "details": {
+          "max_int": 9223372036854775807,
+          "min_int": -9223372036854775807
+        }
+      }
+    },
+    {
+      "name": "instruction leak",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "instruction_leak",
+        "category": "eligibility",
+        "retry": "never",
+        "request_id": "req-leak-1",
+        "correlation_id": "corr-room20-t2",
+        "message": "Out-of-room instructions detected in session record; reply discarded."
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "uncertain outcome retried after backoff",
+      "reason": "an uncertain outcome is reconciled, never retried automatically",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "outcome_uncertain",
+        "category": "outcome",
+        "retry": "after_backoff",
+        "request_id": "req-01HZX3MA",
+        "correlation_id": "corr-wp-m1a",
+        "message": "The upstream did not confirm the write before the connection closed."
+      },
+      "validator": "oneOf"
+    },
+    {
+      "name": "denied filed as availability",
+      "reason": "authority failures are never availability losses",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "availability",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "policy_revision": 41
+        }
+      },
+      "validator": "oneOf"
+    },
+    {
+      "name": "denied made retryable",
+      "reason": "a denial is never retried as is",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "after_backoff",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "policy_revision": 41
+        }
+      },
+      "validator": "oneOf"
+    },
+    {
+      "name": "unknown code",
+      "reason": "the taxonomy is closed",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "forbidden",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "policy_revision": 41
+        }
+      },
+      "validator": "oneOf"
+    },
+    {
+      "name": "nested detail",
+      "reason": "details hold bounded scalars only",
+      "at": "details/grant",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "grant": {
+            "id": 1
+          }
+        }
+      },
+      "validator": "type"
+    },
+    {
+      "name": "detail value too long",
+      "reason": "detail strings are at most 200 characters",
+      "at": "details/reason",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "validator": "maxLength"
+    },
+    {
+      "name": "control character in message",
+      "reason": "messages are single-line text",
+      "at": "message",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "line one\nline two",
+        "details": {
+          "policy_revision": 41
+        }
+      },
+      "validator": "pattern"
+    },
+    {
+      "name": "message too long",
+      "reason": "messages are at most 500 characters",
+      "at": "message",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+        "details": {
+          "policy_revision": 41
+        }
+      },
+      "validator": "maxLength"
+    },
+    {
+      "name": "missing message",
+      "reason": "every error has a message",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "details": {
+          "policy_revision": 41
+        }
+      },
+      "validator": "required"
+    },
+    {
+      "name": "stack trace field",
+      "reason": "no field outside the contract",
+      "at": "(document)",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "policy_revision": 41
+        },
+        "trace": "Traceback ..."
+      },
+      "validator": "additionalProperties"
+    },
+    {
+      "name": "detail integer above signed 63-bit bound",
+      "reason": "detail integers must fit OmniLink audit integer bounds",
+      "at": "details/count",
+      "validator": "maximum",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "count": 9223372036854775808
+        }
+      }
+    },
+    {
+      "name": "detail integer below signed 63-bit bound",
+      "reason": "detail integers must fit OmniLink audit integer bounds",
+      "at": "details/count",
+      "validator": "minimum",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "count": -9223372036854775808
+        }
+      }
+    },
+    {
+      "name": "trailing newline in message",
+      "reason": "error messages must reject trailing newlines",
+      "at": "message",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.\n",
+        "details": {
+          "policy_revision": 41
+        }
+      }
+    },
+    {
+      "name": "trailing newline in request_id",
+      "reason": "opaque IDs must reject trailing newlines",
+      "at": "request_id",
+      "validator": "oneOf",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9\n",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "policy_revision": 41
+        }
+      }
+    },
+    {
+      "name": "instruction leak made retryable",
+      "reason": "instruction leaks are never retried as is",
+      "at": "(document)",
+      "validator": "oneOf",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "instruction_leak",
+        "category": "eligibility",
+        "retry": "after_backoff",
+        "request_id": "req-leak-1",
+        "correlation_id": "corr-room20-t2",
+        "message": "Out-of-room instructions detected."
+      }
+    },
+    {
+      "name": "Unicode NEXT LINE (U+0085) in error detail",
+      "reason": "detail strings reject Unicode control characters and line breaks",
+      "at": "details/x",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "x": "a\u0085b"
+        }
+      }
+    },
+    {
+      "name": "Unicode NEXT LINE (U+0085) in error message",
+      "reason": "error messages reject Unicode control characters and line breaks",
+      "at": "message",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "a\u0085b",
+        "details": {
+          "policy_revision": 41
+        }
+      }
+    },
+    {
+      "name": "Unicode LINE SEPARATOR (U+2028) in error detail",
+      "reason": "detail strings reject Unicode control characters and line breaks",
+      "at": "details/x",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "x": "a\u2028b"
+        }
+      }
+    },
+    {
+      "name": "Unicode LINE SEPARATOR (U+2028) in error message",
+      "reason": "error messages reject Unicode control characters and line breaks",
+      "at": "message",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "a\u2028b",
+        "details": {
+          "policy_revision": 41
+        }
+      }
+    },
+    {
+      "name": "Unicode PARAGRAPH SEPARATOR (U+2029) in error detail",
+      "reason": "detail strings reject Unicode control characters and line breaks",
+      "at": "details/x",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "No grant covers this capability.",
+        "details": {
+          "x": "a\u2029b"
+        }
+      }
+    },
+    {
+      "name": "Unicode PARAGRAPH SEPARATOR (U+2029) in error message",
+      "reason": "error messages reject Unicode control characters and line breaks",
+      "at": "message",
+      "validator": "pattern",
+      "instance": {
+        "schema_version": "1.0",
+        "code": "denied",
+        "category": "authority",
+        "retry": "never",
+        "request_id": "req-01HZX3M9",
+        "correlation_id": "corr-room20-t1",
+        "message": "a\u2029b",
+        "details": {
+          "policy_revision": 41
+        }
+      }
+    }
+  ]
+}

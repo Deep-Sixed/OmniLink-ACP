@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="OmniLink">
+  <circle cx="32" cy="32" r="29" fill="none" stroke="#2f6fde" stroke-width="5"/>
+  <circle cx="32" cy="32" r="9" fill="#2f6fde"/>
+  <circle cx="32" cy="9" r="5" fill="#16a394"/>
+  <circle cx="52" cy="44" r="5" fill="#16a394"/>
+  <circle cx="12" cy="44" r="5" fill="#16a394"/>
+  <path d="M32 14v9M47 41l-8-5M17 41l8-5" stroke="#16a394" stroke-width="3" stroke-linecap="round"/>
+</svg>
