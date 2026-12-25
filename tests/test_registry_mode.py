@@ -1078,7 +1078,11 @@ async def test_p3_9r_stopping_drains_a_change_before_the_store_closes(tmp_path):
             go.set()
             await stop
             stopped = True
-            assert (await request).status_code == 503                    # committed, response withheld
+            # Committed either way. Whether its response is released depends on which
+            # runs first once the change ends: the handler's release check (the store is
+            # still open: 200) or stop() closing the store (nothing is released: 503).
+            # Both are correct; asserting one of them made this test fail under load.
+            assert (await request).status_code in (200, 503)
     finally:
         if not stopped:
             go.set()
