@@ -12,7 +12,7 @@ trusted for that client alone: they need not be on ``--oauth-redirect-host`` or
 What a document must be:
 - At its ``client_id``: an https URL on a listed host, with a path, and no query,
   fragment, credentials or port; at most ``MAX_URL`` characters.
-- Fetched with GET and no redirect, within ``FETCH_SECONDS``, at most
+- Fetched with GET, no redirect and no environment proxy, within ``FETCH_SECONDS`` in all, at most
   ``MAX_DOCUMENT_BYTES``, answering 200 with a JSON object.
 - Its ``client_id`` exactly the URL it was fetched from.
 - A public client: no ``client_secret``, and ``token_endpoint_auth_method`` absent or
@@ -24,11 +24,18 @@ What a document must be:
 
 A fetched document is used for ``CACHE_SECONDS``; one that cannot be fetched or is
 invalid makes the client unknown (no stale copy is used).
+
+Anyone who can reach the OAuth listener can name a URL on a listed host, so fetches (and
+the audit records of refused documents) are limited to ``MAX_FETCHES`` per
+``BUDGET_SECONDS``. Clients OmniLink already keeps have a budget of their own, so
+strangers' URLs cannot use up theirs.
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
+import logging
 import re
 import time
 from urllib.parse import urlsplit
@@ -40,11 +47,14 @@ MAX_DOCUMENT_BYTES = 5 * 1024
 FETCH_SECONDS = 5.0
 CACHE_SECONDS = 300
 MAX_CACHED = 64
+MAX_FETCHES = 20
+BUDGET_SECONDS = 60
 GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
 RESPONSE_TYPES = frozenset({"code"})
 # The fields kept from a document; anything else in it is ignored.
 KEPT = ("client_name", "client_uri", "logo_uri")
 
+_log = logging.getLogger("omnilink.oauth")
 _DNS_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
 
 
@@ -56,8 +66,8 @@ def is_metadata_url(client_id: str, hosts: tuple[str, ...]) -> bool:
     """Whether ``client_id`` is a metadata document URL OmniLink may fetch."""
     if not hosts or not isinstance(client_id, str) or len(client_id) > MAX_URL:
         return False
-    parts = urlsplit(client_id)
     try:
+        parts = urlsplit(client_id)
         port = parts.port
     except ValueError:
         return False
@@ -78,7 +88,10 @@ def _loopback(host: str) -> bool:
 def _redirect_ok(uri: object) -> bool:
     if not isinstance(uri, str) or len(uri) > 2048:
         return False
-    parts = urlsplit(uri)
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
     host = (parts.hostname or "").lower()
     if parts.username or parts.password or parts.fragment:
         return False
@@ -121,9 +134,11 @@ def client_metadata(url: str, raw: bytes, scope: str) -> dict:
 
 
 async def fetch_document(url: str, transport: httpx.AsyncBaseTransport | None = None) -> bytes:
-    """GET ``url`` with no redirect and a size and time limit (``transport``: tests)."""
+    """GET ``url`` with no redirect and a size and total time limit (``transport``: tests)."""
     try:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=FETCH_SECONDS, transport=transport) as http:
+        # httpx's timeout is per read, which a slow answer can stretch: the deadline is for all of it.
+        async with asyncio.timeout(FETCH_SECONDS), httpx.AsyncClient(
+                follow_redirects=False, trust_env=False, timeout=FETCH_SECONDS, transport=transport) as http:
             async with http.stream("GET", url, headers={"Accept": "application/json"}) as response:
                 if response.status_code != 200:
                     raise ClientMetadataError(f"the document answered HTTP {response.status_code}")
@@ -133,8 +148,25 @@ async def fetch_document(url: str, transport: httpx.AsyncBaseTransport | None = 
                     if len(body) > MAX_DOCUMENT_BYTES:
                         raise ClientMetadataError(f"the document is larger than {MAX_DOCUMENT_BYTES} bytes")
                 return bytes(body)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, TimeoutError) as exc:
         raise ClientMetadataError(f"the document could not be fetched ({type(exc).__name__})") from exc
+
+
+class FetchBudget:
+    """At most ``MAX_FETCHES`` fetches per ``BUDGET_SECONDS``."""
+
+    def __init__(self) -> None:
+        self._ends = 0.0
+        self._used = 0
+
+    def take(self) -> bool:
+        now = time.monotonic()
+        if now >= self._ends:
+            self._ends, self._used = now + BUDGET_SECONDS, 0
+        self._used += 1
+        if self._used == MAX_FETCHES + 1:            # once per period, however many are refused
+            _log.warning("Too many OAuth client metadata documents asked for; refusing more for now")
+        return self._used <= MAX_FETCHES
 
 
 class DocumentCache:

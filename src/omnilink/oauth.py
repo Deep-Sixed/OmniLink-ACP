@@ -259,6 +259,8 @@ class OmniLinkOAuth(OAuthProvider):
         self.runtime = runtime
         self.settings = settings
         self._documents = client_metadata.DocumentCache()
+        # Fetches for clients already kept, and for any other URL on a listed host.
+        self._known_fetches, self._new_fetches = client_metadata.FetchBudget(), client_metadata.FetchBudget()
         self._pending: dict[str, _Pending] = {}
 
     @property
@@ -290,6 +292,9 @@ class OmniLinkOAuth(OAuthProvider):
         kept as an OAuth client, so its grants and tokens refer to it as to any other."""
         metadata = self._documents.get(url)
         if metadata is None:
+            known = await asyncio.to_thread(self.state.get_client, url) is not None
+            if not (self._known_fetches if known else self._new_fetches).take():
+                return None
             host = urlsplit(url).hostname
             try:
                 raw = await client_metadata.fetch_document(url)

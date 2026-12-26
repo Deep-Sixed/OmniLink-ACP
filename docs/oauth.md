@@ -41,7 +41,9 @@ hosts whose documents OmniLink fetches: `--oauth-client-metadata-host HOST`
 
 **What OmniLink fetches.** Only an `https` URL on a listed host, with a path, and no
 query, fragment, credentials, port or dot segments (512 characters at most). It sends a
-plain `GET`, follows no redirect, waits at most 5 seconds and reads at most 5 KiB.
+plain `GET`, follows no redirect, waits at most 5 seconds in all and reads at most
+5 KiB. It makes at most 20 such requests a minute for clients it does not keep yet, and
+another 20 for clients it does; past that, the client is unknown until the next minute.
 Nothing is fetched from a host that is not listed.
 
 **What a document must be.**

@@ -1,6 +1,8 @@
 """OAuth Client ID Metadata Documents: a client whose client_id is the https URL of
 a document describing it, fetched only from a host the operator lists."""
+import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -134,6 +136,25 @@ async def test_an_unreachable_document_is_refused_without_detail():
     assert str(caught.value) == 'the document could not be fetched (ConnectError)'
 
 
+async def test_a_slow_document_is_given_up_after_one_deadline_for_all_of_it(monkeypatch):
+    class Slow(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(200):                                   # each read is quick; all of them are not
+                await asyncio.sleep(0.05)
+                yield b' '
+    monkeypatch.setattr(client_metadata, 'FETCH_SECONDS', 0.3)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Slow()))
+    async with asyncio.timeout(5):
+        with pytest.raises(ClientMetadataError, match='TimeoutError'):
+            await client_metadata.fetch_document(URL, transport)
+
+
+def test_a_malformed_url_is_refused_not_an_error():
+    assert not is_metadata_url('https://[bad', (HOST,))
+    with pytest.raises(ClientMetadataError, match='redirect_uris'):
+        validate(URL, json.dumps(document(redirect_uris=['https://[bad'])).encode(), SCOPE)
+
+
 # -- the listener ----------------------------------------------------------------------------------------
 
 class Documents:
@@ -259,3 +280,30 @@ async def test_a_cached_document_client_is_kept_even_if_its_row_was_evicted(docs
     code = _code_from(await consent(w, URL, challenge))
     assert (await exchange(w, URL, code, verifier)).status_code == 200
     assert documents.fetched == [URL]                                  # from the cache
+
+
+async def test_unknown_urls_cannot_cause_unlimited_fetches_or_audit_records(docs_world, monkeypatch):
+    w, documents = docs_world
+    clock = [1000.0]
+    # This module's clock only: the event loop needs the real one.
+    monkeypatch.setattr(client_metadata, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def ask(client_id):
+        return await w.http.get('/authorize', params={'response_type': 'code', 'client_id': client_id})
+
+    def audited():
+        return len(w.runtime.registry.audit.events('oauth.client_metadata_refused'))
+
+    _, challenge = pkce()
+    await consent(w, URL, challenge, action='deny')               # a client OmniLink keeps
+    documents.fetched.clear()
+    clock[0] += client_metadata.CACHE_SECONDS + 1                     # its cached document has expired
+    for i in range(client_metadata.MAX_FETCHES + 15):
+        assert (await ask(f'https://{HOST}/{i}')).status_code == 400
+    assert len(documents.fetched) == audited() == client_metadata.MAX_FETCHES
+    _, challenge = pkce()
+    await consent(w, URL, challenge, action='deny')               # still served: it has its own budget
+    assert documents.fetched[-1] == URL
+    clock[0] += client_metadata.BUDGET_SECONDS + 1
+    await ask(f'https://{HOST}/later')
+    assert documents.fetched[-1] == f'https://{HOST}/later'
