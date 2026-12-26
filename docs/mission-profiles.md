@@ -75,7 +75,8 @@ that requires delegation still needs the principal's own ContextBridge delegatio
 per-principal credential for its current revision, checked at send as before; a plan reports
 `delegation: missing` for such a capability. Device limits only ever **narrow** the devices a
 delegation lets the principal name (a call naming another device is refused before anything
-is sent, `device_restricted`, and a `list_devices` listing shows only the allowed ones);
+is sent, `device_restricted`; a copy must be allowed both its devices; and the device and
+copy-job listings show only the allowed ones);
 ContextBridge's own grant and device policy still apply independently. Scope templates only
 fill in the request for a delegation (`omnilink-admin delegate --profile`); ContextBridge's
 owner still approves it, or not, in ContextBridge's own consent.

@@ -805,6 +805,34 @@ async def test_device_limits_narrow_a_delegation_at_send_and_never_widen_it(tmp_
         await close()
 
 
+async def test_device_limits_cover_both_devices_of_a_copy_and_its_jobs(tmp_path, monkeypatch):
+    pytest.importorskip('contextbridge')
+    from fastmcp.exceptions import ToolError
+    from test_contextbridge import delegate, ignoring_requested_devices, start
+    ignoring_requested_devices(monkeypatch)
+    scopes = ('computer:read', 'computer:write')
+    w, close = await start(tmp_path, alice=('mcp:cb/copy_file', 'mcp:cb/copy_status'),
+                           bridge_kwargs={'allow_scopes': scopes, 'writable': True})
+    try:
+        await delegate(w.runtime, w.bridge, 'alice', devices=('local', 'workstation'), scopes=scopes)
+        profiles = Profiles(w.runtime.registry)
+        paths = {'source_path': 'hello.txt', 'destination_path': 'copy.txt'}
+        async with w.client() as c:
+            done = (await c.call_tool('cb__copy_file', paths)).structured_content
+            assert done['state'] == 'completed'
+        # Both devices stay delegated; her restrictions now allow only workstation.
+        profiles.apply([{'op': 'restrict', 'client': 'alice', 'restrictions': {'devices': {'cb': ['workstation']}}}])
+        async with w.client() as c:
+            before = len(w.audit())
+            for named in ('source_device', 'destination_device'):              # the other is ``local``
+                with pytest.raises(ToolError):
+                    await c.call_tool('cb__copy_file', {**paths, named: 'workstation'})
+            assert len(w.audit()) == before                                    # never reached ContextBridge
+            assert (await c.call_tool('cb__copy_status', {})).structured_content == {'jobs': []}
+    finally:
+        await close()
+
+
 def test_delegate_fills_its_request_from_a_profile_template(w, capsys):
     from types import SimpleNamespace
     from omnilink.admin import AdminError, _delegation_request

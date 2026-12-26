@@ -83,7 +83,7 @@ from starlette.routing import Route
 from .core.logins import Logins
 from .core.admins import scopes_for_role
 from .core.oauth import DASHBOARD_CLIENT, OAuthState, OAuthStateError
-from .front import CoreProvider
+from .front import CoreProvider, RefusedCalls
 from .identifiers import PRINCIPAL_ID
 
 _log = logging.getLogger("omnilink.oauth")
@@ -821,7 +821,8 @@ def build_app(runtime: Any, settings: OAuthSettings, sessions: Any = None):
     dashboard = settings.dashboard_client()
     if dashboard is not None:
         OAuthState(runtime.store, runtime.registry.audit).ensure_client(DASHBOARD_CLIENT, dashboard)
-    server = FastMCP("OmniLink", auth=provider, providers=[CoreProvider(runtime)])
+    tools = CoreProvider(runtime)
+    server = FastMCP("OmniLink", auth=provider, providers=[tools], middleware=[RefusedCalls(tools)])
     # The A2A endpoints (4b-2): OAuth access tokens for <issuer>/a2a with scope a2a.
     from .a2a_front import routes as a2a_routes
     server._additional_http_routes.extend(a2a_routes(
