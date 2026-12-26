@@ -385,6 +385,7 @@ def gate(run, fault):
           and gateway.returncode in (0, -signal.SIGTERM), gateway.returncode)
     if fault == "process":
         subprocess.Popen(["sleep", "60"], env=run.env, start_new_session=True)
+        wait(lambda: g2.processes(work), 5)         # its environment reads as empty for a moment after the start
     check("5: no process left", wait(lambda: not g2.processes(work), 5), g2.processes(work))
     check("5: no mount left", not g2.mounts(work), g2.mounts(work))
 
