@@ -10,7 +10,8 @@ threat model, the gates it has to pass, in order, and the results so far.
 - Criteria are written down before a gate runs, and are not relaxed to fit a result.
 - After a change to the bridge, or to how OmniLink handles calls, the gates that depend on
   it are run again.
-- G1 to G8 use a local test gateway with test tools, and no production credential.
+- G1 to G8 use a local test gateway with test tools, and no production credential. G9 and the second part
+  of G10 use a deployed gateway, with principals made for them.
 - mcpfs is pinned to commit `48b359f59fb58b7d679594d42dadaa205fd2e62c`.
 - Each harness from G2 on has a `--self-test`: it breaks the run on purpose, and every fault must be
   noticed by its own check.
@@ -51,6 +52,7 @@ Run on WSL 2 with Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user
 says what it needs.
 
 - **G2 to G6 and G8:** on 2026-12-26 with OmniLink `v0.1.0`, each with its self-test.
+- **G9:** on 2026-12-26, through a deployed OmniLink `v0.1.0` behind a public tunnel, and ContextBridge.
 - **G1 and G7:** on 2026-12-24 and 2026-12-25, before `v0.1.0`. They test mcpfs and the separation of
   OS users.
 
@@ -64,7 +66,7 @@ says what it needs.
 | **G6** Grants | On a live mount, a new grant works and a removed one is refused, each at the next call | `g6-grants.py` | Passed, 49 checks |
 | **G7** Isolation | Two agents under two OS users cannot use or reach each other's mount, credentials, processes or tools, or become root | `g7-isolation.py` | Passed, 80 checks, **only with Windows interoperability and drives turned off** |
 | **G8** Audit | Every call that was sent has its authorizations and exactly one true result, under the right principal; an unknown outcome is recorded `uncertain`; no call runs twice | `g8-audit.py` | Passed, 55 checks |
-| **G9** Real computer | A dedicated principal, read-only tools first, then one reversible write; results and audit agree with the computer | | Not run |
+| **G9** Real computer | A dedicated principal, read-only tools first, then one reversible write; results and audit agree with the computer | `g9-real-computer.py` | Passed, 53 checks, and all 19 calls agree in three logs |
 | **G10** CLI agents | Two different agents find and call tools through the mount without MCP configuration, and handle a refusal and an unknown outcome without retrying blindly | | Not run |
 
 Several gates failed before they passed. Two of the failures led to changes in what is tested here:
@@ -83,6 +85,10 @@ Against `v0.1.0`, three gates failed once. Each was corrected and run again in f
 - **G3** was started in a way that made its commands ignore Ctrl-C.
 - **G5** took the outage to begin when the gateway's last listener closed. On SIGTERM the listeners closed
   seconds apart, so it counted too few calls. It now measures each mount's own listener.
+
+**G9** compares every call with OmniLink's audit, ContextBridge's log and the computer's own. The principal could
+write only during its second run, which changed one file in a scratch folder and restored it. Its first run
+ended before any call, by a fault in the script, and was repeated in full.
 
 The other failed runs came from the harnesses or the test machine.
 
