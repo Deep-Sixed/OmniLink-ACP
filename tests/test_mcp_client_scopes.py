@@ -15,7 +15,7 @@ from omnilink.oauth import OAuthSettings
 
 from conftest import client, free_port
 from test_front import Setup
-from test_oauth import PASS, World, _hidden, listening, pkce, to_client
+from test_oauth import PASS, World, _hidden, listening, pkce, to_client, without_random_values
 
 CALLBACK = 'http://localhost:51473/callback'           # Claude Code's loopback callback
 EVERY_SCOPE = 'mcp a2a rest admin:read admin:write'
@@ -114,10 +114,8 @@ async def test_a_request_naming_no_scope_gets_its_resources_plane_never_every_re
     assert answer.status_code == 302 and urlsplit(answer.headers['location']).path == '/consent'
     request_id = parse_qs(urlsplit(answer.headers['location']).query)['request'][0]
     page = await w.http.get('/consent', params={'request': request_id})
-    # The page shows random identifiers (the client's and the request's); their hex can
-    # contain "a2a", so they are removed before looking for the scopes.
-    text = page.text.replace(client_id, '').replace(request_id, '')
-    assert 'admin:' not in text and 'a2a' not in text                # MCP only is shown for approval
+    shown = without_random_values(page.text)
+    assert 'admin:' not in shown and 'a2a' not in shown              # MCP only is shown for approval
 
 
 async def test_the_planes_stay_separate(world):
