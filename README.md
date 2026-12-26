@@ -60,6 +60,9 @@ under `deploy/` support integration tests and use example addresses.
 See the [collaboration contracts](docs/agent-collaboration-contracts.md)
 for the versioned JSON schemas. This project is alpha software.
 
+OmniLink ACP was developed in a private repository before its public release in
+December 2026. This repository's history begins with that release.
+
 ## License
 
 [MIT](LICENSE). The bundled Archivo fonts carry their own
