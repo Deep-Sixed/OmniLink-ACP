@@ -19,7 +19,8 @@ error. Its text is a JSON envelope:
 
 The table is `ERROR_CODES` in `src/omnilink/front.py`. Every MCP tool error OmniLink
 raises comes from it, including errors from the `search` profile's `omnilink_search`
-and `omnilink_call`. The A2A facade tools keep their own errors.
+and `omnilink_call`. The A2A facade tools keep their own errors, and a
+name called directly that is no tool gets the MCP library's plain `Unknown tool: …`.
 
 ## Codes
 
@@ -29,7 +30,7 @@ the call is safe to retry once the cause is fixed.
 | Code | Meaning | Sent? |
 | --- | --- | --- |
 | `GATEWAY_NOT_READY` | The gateway's configuration is not applied | No |
-| `TOOL_NOT_PERMITTED` | The caller may not call this tool, or it does not exist. A hidden tool and a missing one read the same | No |
+| `TOOL_NOT_PERMITTED` | The caller may not call this tool, or `omnilink_call` was given a name that is no tool | No |
 | `INVALID_ARGUMENTS` | The caller may call the tool, but the arguments do not match its input schema. Input is checked only after authorization, so this never reveals a hidden tool | No |
 | `GATEWAY_BUSY` | Too many calls in flight, in total or for this caller | No |
 | `DEVICE_NOT_AVAILABLE` | ContextBridge: the named device does not exist or is not in the caller's delegation. The two cases read the same, so devices cannot be enumerated | No |

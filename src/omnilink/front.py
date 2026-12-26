@@ -52,12 +52,14 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Any
 
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.auth import AccessToken, TokenVerifier
 from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.middleware import Middleware
 from fastmcp.server.providers import Provider
 from fastmcp.tools import Tool
 from fastmcp.tools.tool import ToolResult
@@ -65,7 +67,7 @@ from mcp.types import ContentBlock, TextContent, ToolAnnotations
 from pydantic import PrivateAttr, TypeAdapter
 
 from .auth import MIN_TOKEN_LENGTH, hash_token
-from .capabilities import CapabilityError, parse_capability
+from .capabilities import NAMESPACE, CapabilityError, parse_capability
 from .config_sync import SyncState
 from .core.adapter import Status
 from .core.audit import AuditUnavailable
@@ -84,6 +86,9 @@ TOOL_ERROR = "Upstream returned a tool error"
 HTTP_ERROR = "Upstream returned HTTP {}"
 GRPC_ERROR = "Upstream returned gRPC status {}"
 FAILED = "Upstream invocation failed"
+# Audit reasons for calls refused before there is a capability to authorize.
+UNKNOWN = "unknown tool"
+COLLISION = "tool names collide"
 
 # The error codes a caller can see (docs/errors.md), each with OmniLink's own fixed message. The
 # code is stable; the message is for people. UPSTREAM_TOOL_ERROR shows the tool's own text
@@ -372,15 +377,49 @@ class CallTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         name, inner = arguments.get("name"), arguments.get("arguments", {})
         if not isinstance(name, str) or not isinstance(inner, dict):
+            self._provider.refused(name, "malformed call")
             raise tool_error("TOOL_NOT_PERMITTED")
         try:
             _, names = await self._provider._names()
         except ExposureError as exc:
+            self._provider.refused(name, COLLISION)
             raise tool_error("TOOL_NOT_PERMITTED") from exc
         capability = names.get(name)
         if capability is None:
+            self._provider.refused(name, UNKNOWN)
             raise tool_error("TOOL_NOT_PERMITTED")
         return await self._provider._tool(capability, name).run(inner)
+
+
+def _names_a_tool(name: str) -> bool:
+    if _NAME.fullmatch(name):
+        namespace, separator, tool = name.partition("__")
+        return bool(separator and tool and NAMESPACE.fullmatch(namespace))
+    try:
+        parse_capability(name)
+    except CapabilityError:
+        return False
+    return True
+
+
+class RefusedCalls(Middleware):
+    """Audits a ``tools/call`` whose name is no tool: FastMCP refuses it itself."""
+
+    def __init__(self, provider: CoreProvider):
+        self.provider = provider
+
+    async def on_call_tool(self, context, call_next):
+        try:
+            return await call_next(context)
+        except NotFoundError:
+            name = context.message.name
+            try:
+                await self.provider._names()
+            except ExposureError:
+                self.provider.refused(name, COLLISION)
+            else:
+                self.provider.refused(name, UNKNOWN)
+            raise
 
 
 class CoreProvider(Provider):
@@ -472,6 +511,17 @@ class CoreProvider(Provider):
             names, _ = exposure(registry.all_current_capabilities())
         self._names_cache = (revision, names)
         return revision, names
+
+    def refused(self, name: Any, reason: str) -> None:
+        """Audit a call that names no capability, so that never reaches the dispatcher's
+        own audited decision. The name is the caller's text: it is kept only if it has
+        the form of an exposed name or a capability ID."""
+        caller = _caller()
+        if caller is None:
+            return
+        target = name if isinstance(name, str) and _names_a_tool(name) else None
+        self.runtime.dispatcher.audit("invoke.denied", None, caller[0], None, uuid.uuid4().hex,
+                                      reason=reason, target=target)
 
     async def _names(self) -> tuple[int, dict[str, Capability]]:
         return await asyncio.to_thread(self._snapshot)
@@ -669,7 +719,8 @@ def health_routes(runtime: Any) -> list:
 
 def build_front(runtime: Any) -> FastMCP:
     verifier = CoreTokenVerifier(runtime)
-    server = FastMCP("OmniLink", auth=verifier, providers=[CoreProvider(runtime)])
+    provider = CoreProvider(runtime)
+    server = FastMCP("OmniLink", auth=verifier, providers=[provider], middleware=[RefusedCalls(provider)])
 
     async def caller(token: str):
         # The A2A endpoints (4b-2) on this listener take the same client tokens.
