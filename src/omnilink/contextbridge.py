@@ -121,7 +121,7 @@ def parse_contextbridge(entry: Any) -> tuple[str, dict, None, dict]:
     There is no upstream credential: every call carries its caller's own delegation."""
     if not isinstance(entry, dict):
         raise ContextBridgeConfigError("each ContextBridge upstream must be an object")
-    allowed = {"namespace", "url", "resource", "catalogue", "allow_private", "tls"}
+    allowed = {"namespace", "url", "resource", "catalogue", "allow_private", "tls", "error_text"}
     if set(entry) - allowed:
         raise ContextBridgeConfigError("unknown ContextBridge fields; allowed: " + ", ".join(sorted(allowed)))
     namespace = entry.get("namespace")
@@ -143,6 +143,8 @@ def parse_contextbridge(entry: Any) -> tuple[str, dict, None, dict]:
     parse_entry_allow_private(entry, flags, ContextBridgeConfigError)
     from .tls import parse_upstream_tls
     parse_upstream_tls(entry, flags, ContextBridgeConfigError)
+    from .mcp_backend import parse_error_text
+    parse_error_text(entry, flags, ContextBridgeConfigError)
     return namespace, {"transport": "contextbridge", "url": url, "resource": resource,
                        "catalogue": catalogue}, None, flags
 

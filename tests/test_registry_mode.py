@@ -276,7 +276,11 @@ async def test_an_upstream_lifecycle_with_review_through_the_api(plane):
     with pytest.raises(ToolError):
         await p.tool(p.setup.alice)
     upstreams = (await p.call('GET', '/upstreams')).json()
-    assert [u['namespace'] for u in upstreams] == ['second']
+    assert [(u['namespace'], u['error_text']) for u in upstreams] == [('second', None)]
+    assert (await p.call('PUT', '/upstreams/second', json={**second, 'error_text': False})).status_code == 200
+    assert (await p.call('GET', '/upstreams')).json()[0]['error_text'] is False
+    refused = await p.call('PUT', '/upstreams/second', json={**second, 'error_text': 'yes'})
+    assert refused.status_code == 400 and refused.json()['error'] == 'error_text must be true or false'
     bad = await p.call('POST', '/upstreams', json={'namespace': 'x', 'transport': 'stdio', 'sandbox': False, 'command': 'relative'})
     assert bad.status_code == 400
 

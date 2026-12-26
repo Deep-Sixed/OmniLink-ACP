@@ -30,9 +30,9 @@ hides every tool (fail closed). A capability whose name MCP clients cannot carry
 is not exposed; the runtime refuses to start if any exists, as Phase 2b did.
 
 **Errors.** OmniLink's own errors are the same small set Phase 2b used, and their
-reasons stay in the audit log. An MCP tool error carries the upstream tool's own
-text, after the post-invoke guardrails, as a result would, or ``Upstream returned a
-tool error`` when there is no text to show (see ``mcp_backend``).
+reasons stay in the audit log. An MCP tool error is ``Upstream returned a tool error``,
+or the upstream tool's own text, after the post-invoke guardrails, where the upstream's
+settings allow it (by default only an upstream given no credential; see ``mcp_backend``).
 
 **The listener** (``serve``) answers only requests that name it by a loopback name
 (``127.0.0.1``, ``localhost`` or ``::1``, any port) and, from a browser, only pages
@@ -218,7 +218,7 @@ class CoreTool(Tool):
             return ToolResult(content=content, structured_content=value.get("structuredContent"))
         if result.status == Status.FAILED and result.error is not None and result.error.protocol == "mcp" \
                 and result.error.code == "tool_error":
-            # The upstream tool's own text, after the guardrails; the fixed text if it had none.
+            # The upstream tool's own text where allowed, after the guardrails; otherwise the fixed text.
             raise ToolError(result.error.message or TOOL_ERROR)
         raise ToolError(FAILED)
 
