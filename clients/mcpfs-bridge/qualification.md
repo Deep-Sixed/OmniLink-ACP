@@ -51,7 +51,9 @@ T1 and T3 are open risks. Each agent needs its own OS user or VM, and its own pr
 Run on WSL 2 with Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user. Each script's header
 says what it needs.
 
-- **G2 to G6 and G8:** on 2026-12-26 with OmniLink `v0.1.0`, each with its self-test.
+- **G2 to G6 and G8:** on 2026-12-26 with OmniLink `v0.1.0` and again with `v0.1.1` (`08c3796`).
+  On `v0.1.1`, all 338 checks and all six self-tests passed on the first run against isolated local gateways.
+  Each gate and its self-test finished before the next gate started.
 - **G9 and G10:** on 2026-12-26. G9 and the second part of G10 went through a deployed OmniLink `v0.1.0` behind a
   public tunnel, and ContextBridge. G10 used Codex CLI 0.179.0, Hermes Agent 1.1.0 and
   Antigravity CLI 1.6.4 with a Gemini model.
@@ -117,4 +119,4 @@ The other failed runs came from the harnesses or the test machine.
   recorded as completed, although the agent saw an error.
 - **On SIGTERM, `v0.1.0` can take calls for some seconds that it no longer runs.** One listener closes and
   the others still accept. The bridge says that the outcome of such a call is unknown.
-  `v0.1.1` closes them together. **G2 to G6 and G8 have not been run again with it on WSL.**
+  `v0.1.1` closes them together.
