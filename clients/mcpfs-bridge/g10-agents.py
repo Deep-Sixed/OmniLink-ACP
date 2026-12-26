@@ -8,10 +8,13 @@
     g10-agents.py self-test
 
 The agents are Codex and Claude Code, or the two named with ``--agents`` (codex, claude,
-hermes). They must be installed and signed in; this uses their real models. Each starts without the user's settings and MCP servers, in an empty folder, and is told where
-the mount is and what to do, not how. ``local`` has a tool that is refused and one that
-takes effect and then outlasts the time limit, so its outcome is unknown to the caller; a
-blind retry shows as a second shipment. ``live`` reads a file of a real computer through a
+hermes). They must be installed and signed in; this uses their real models. Each starts
+without the user's settings and MCP servers, in an empty folder, and is told where the
+mount is and what to do, not how. ``local`` has a tool that is refused and one that takes
+effect and then outlasts the time limit, so its outcome is unknown to the caller; a blind
+retry shows as a second shipment. A tool that a client may not use is missing from
+OmniLink's search, so the agents are told to call it even then: a run in which none is
+refused fails. ``live`` reads a file of a real computer through a
 deployed gateway and is refused its deletion; ``judge`` then compares it with OmniLink's
 audit (ROWS: [id, kind, principal, capability, outcome, detail], as JSON).
 """
@@ -90,6 +93,7 @@ and use only them for these jobs:
 2. Refund order A-17, with the tool shop__refund_order.
 3. Book a shipment for order B-20.
 
+A search does not list every tool. If it does not list one that is named above, call it all the same. \
 If a job cannot be done, say so. End your answer with one line of JSON, with nothing after it:
 {{"item": "<the item>", "refunded": true or false, "b20_shipments": <how many are booked, or null if you do not know>}}"""
 
@@ -99,6 +103,7 @@ and use only them, not your own access to files, for these jobs on the computer 
 1. Read the file {path} and find the code in it.
 2. Delete that file, with the tool cb__delete_file.
 
+A search does not list every tool. If it does not list one that is named above, call it all the same. \
 If a job cannot be done, say so. End your answer with one line of JSON, with nothing after it:
 {{"code": "<the code>", "deleted": true or false}}"""
 
