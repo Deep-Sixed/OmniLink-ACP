@@ -153,6 +153,12 @@ def main() -> None:
                         help="the operator's plugins file (5a-2): contained plugins and their approved hooks")
     parser.add_argument("--a2a-facade", action="store_true",
                         help="also offer A2A agents to MCP clients as four generic tools (4b; off by default)")
+    parser.add_argument("--session-limit", type=int, default=64, metavar="N",
+                        help="the most stateful MCP sessions one principal may hold open on each MCP listener "
+                             "(1 to 10000, default 64); a request opening another gets 503 until one ends")
+    parser.add_argument("--session-idle-seconds", type=float, default=1800.0, metavar="SECONDS",
+                        help="end an MCP session after this long with no request in flight and no open stream "
+                             "(1 to 604800, default 1800); the client then initializes again")
     parser.add_argument("--new-client-token", action="store_true",
                         help="print a new client token and the token_sha256 for its config entry")
     args = parser.parse_args()
@@ -204,6 +210,11 @@ def main() -> None:
     if admin_port == args.port:
         sys.exit("--admin-port must differ from --port: the control plane has its own listener")
 
+    from .sessions import SessionLimitError, SessionLimits
+    try:
+        session_limits = SessionLimits(args.session_limit, args.session_idle_seconds)
+    except SessionLimitError as exc:
+        sys.exit(f"--session-limit / --session-idle-seconds: {exc}")
     if args.grpc_port is not None and args.grpc_port in (args.port, admin_port, args.oauth_port):
         sys.exit("--grpc-port must differ from the other ports: it is a listener of its own")
 
@@ -314,20 +325,27 @@ def main() -> None:
     async def serve() -> None:
         async with Runtime(args.config, database, a2a_facade=args.a2a_facade, plugins=args.plugins) as runtime:
             gateway = build_front(runtime)
-            from .tls import uvicorn_tls
-            planes = [asyncio.create_task(gateway.run_async(transport="http", host=LOOPBACK, port=args.port,
-                                                            path="/mcp", uvicorn_config=uvicorn_tls(http_tls))),
+            from .listeners import ConnectionGuard, limit_loop_logging, limit_server_logging
+            # One connection budget for every HTTP listener: they share this process's
+            # descriptors.
+            guard = ConnectionGuard.for_process()
+            limit_loop_logging(asyncio.get_running_loop())
+            limit_server_logging()
+            from .front import serve as serve_data
+            planes = [asyncio.create_task(serve_data(gateway, args.port, host=LOOPBACK, tls=http_tls, guard=guard,
+                                                     sessions=session_limits)),
                       asyncio.create_task(serve_management(runtime, sock=admin_socket, oauth=admin_oauth,
-                                                           tls=http_tls, endpoints=endpoints))]
+                                                           tls=http_tls, endpoints=endpoints, guard=guard))]
             if oauth_socket is not None:
                 from .oauth import serve as serve_oauth
-                planes.append(asyncio.create_task(serve_oauth(runtime, oauth_settings, oauth_socket, http_tls)))
+                planes.append(asyncio.create_task(serve_oauth(runtime, oauth_settings, oauth_socket, http_tls,
+                                                              guard=guard, sessions=session_limits)))
             if args.grpc_port is not None:
                 from .grpc_front import serve as serve_grpc
                 planes.append(asyncio.create_task(serve_grpc(runtime, args.grpc_port, grpc_tls)))
             if secrets_socket is not None:
                 from .secrets_api import serve as serve_secrets
-                planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls)))
+                planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls, guard=guard)))
             try:
                 done, _ = await asyncio.wait(planes, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:

@@ -1,0 +1,659 @@
+diff --git a/README.md b/README.md
+index e40363e..a0f86e2 100644
+--- a/README.md
++++ b/README.md
+@@ -193,9 +193,11 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
+ | --- | --- | --- |
+ | APPEND | `_IOW('M', 0x70, char[4096])` | Append up to 4,092 JSON bytes. The first four bytes are a little-endian length. |
+ | RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
++| START | `_IO('M', 0x73)` | Like RUN, but return 0 at once. Older daemons return `ENOTTY`, having invoked nothing. |
++| POLL | `_IO('M', 0x74)` | Return 0 while a started invocation is running, then once what RUN would have returned. |
+ | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
+ 
+-The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. Set `MCPFS_TOOL_TIMEOUT` to whole seconds from 1 to 86400 when mounting to change the limit for tool calls. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
++The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. Set `MCPFS_TOOL_TIMEOUT` to whole seconds from 1 to 86400 when mounting to change the limit for tool calls. Closing a tool's file while a started invocation is running cancels it too. The kernel closes the file when the helper ends, so interrupting or killing a command cancels its call and no other. RUN cannot be interrupted. A timed-out or cancelled tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
+ 
+ Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
+ 
+diff --git a/fusefs/src/fs.rs b/fusefs/src/fs.rs
+index adfb393..3fdd860 100644
+--- a/fusefs/src/fs.rs
++++ b/fusefs/src/fs.rs
+@@ -198,6 +198,12 @@ impl Filesystem for Mount {
+     ) {
+         match self.ioctls.prepare(&self.vfs, ino, fh, cmd, input, output) {
+             Ok(Prepared::Reply(bytes)) => reply.ioctl(0, &bytes),
++            Ok(Prepared::Status(status)) => reply.ioctl(status, &[]),
++            Ok(Prepared::Start(run)) => {
++                reply.ioctl(0, &[]);
++                let vfs = self.vfs.clone();
++                self.runtime.spawn(async move { run.execute(&vfs).await });
++            }
+             Ok(Prepared::Run(run)) => {
+                 let vfs = self.vfs.clone();
+                 self.runtime.spawn(async move {
+diff --git a/fusefs/tests/mounted.py b/fusefs/tests/mounted.py
+index 9a548ba..df7ca27 100644
+--- a/fusefs/tests/mounted.py
++++ b/fusefs/tests/mounted.py
+@@ -6,6 +6,7 @@ import errno
+ import json
+ import os
+ import pty
++import signal
+ import subprocess
+ import sys
+ import tempfile
+@@ -302,6 +303,39 @@ def check_concurrent_requests(root, gate):
+         assert held.result(timeout=5) == {"foo": 1}
+ 
+ 
++def check_interrupted_calls(root, gate, request_log):
++    def count(method):
++        return request_log.read_text().splitlines().count(method)
++
++    def start(value):
++        calls = count("tools/call")
++        proc = subprocess.Popen(
++            [root / "tools/do_stuff", "--foo", str(value)],
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++        )
++        wait_for(lambda: count("tools/call") == calls + 1)
++        return proc
++
++    def wait_for(condition):
++        deadline = time.monotonic() + 3
++        while not condition():
++            assert time.monotonic() < deadline
++            time.sleep(0.01)
++
++    other = start(1)
++    for cancelled, number in enumerate((signal.SIGINT, signal.SIGTERM, signal.SIGKILL), 1):
++        proc = start(2)
++        proc.send_signal(number)
++        assert proc.communicate(timeout=1) == (b"", b"") and proc.returncode == -number
++        wait_for(lambda: count("notifications/cancelled") == cancelled)
++    assert other.poll() is None
++    (gate / "release").touch()
++    out, err = other.communicate(timeout=3)
++    assert (other.returncode, json.loads(out), err) == (0, {"foo": 1}, b"")
++    assert (count("tools/call"), count("notifications/cancelled")) == (4, 3)
++
++
+ def check_merged_catalog(root):
+     servers = {"alpha": "alpha", "tools": "~server-tools"}
+     assert {p.name for p in root.iterdir()} == {
+@@ -424,6 +458,13 @@ def main():
+         gate.mkdir()
+         with mounted(Path(tmp) / "concurrent", server_args=("--hold-tool", gate)) as root:
+             check_concurrent_requests(root, gate)
++        gate, interrupted_log = Path(tmp) / "interrupted gate", Path(tmp) / "interrupted requests"
++        gate.mkdir()
++        with mounted(
++            Path(tmp) / "interrupted",
++            server_args=("--hold-tool", gate, "--request-log", interrupted_log),
++        ) as root:
++            check_interrupted_calls(root, gate, interrupted_log)
+         with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as root:
+             check_merged_catalog(root)
+ 
+diff --git a/ioctl/src/lib.rs b/ioctl/src/lib.rs
+index df8d504..a7a90e5 100644
+--- a/ioctl/src/lib.rs
++++ b/ioctl/src/lib.rs
+@@ -5,11 +5,12 @@ use std::io::{self, Write};
+ use std::os::fd::AsRawFd;
+ use std::path::Path;
+ use std::sync::{Arc, Mutex};
++use std::time::Duration;
+ 
+ use anyhow::{Context, Result, ensure};
+ use mcpfs_vfs::{FsError, MAX_TOOL_INPUT, ToolStatus, Vfs};
+ use serde_json::Value;
+-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
++use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+ 
+ pub const FRAME: usize = 4096;
+ const HEADER: usize = 4;
+@@ -17,6 +18,12 @@ const PAYLOAD: usize = FRAME - HEADER;
+ pub const APPEND: u32 = nix::request_code_write!(b'M', 0x70, FRAME) as u32;
+ pub const RUN: u32 = nix::request_code_none!(b'M', 0x71) as u32;
+ pub const NEXT: u32 = nix::request_code_read!(b'M', 0x72, FRAME) as u32;
++// RUN blocks the caller in the kernel, where no signal can end it. START and POLL
++// leave the waiting to the caller, so that it can be interrupted.
++pub const START: u32 = nix::request_code_none!(b'M', 0x73) as u32;
++pub const POLL: u32 = nix::request_code_none!(b'M', 0x74) as u32;
++pub const POLL_RUNNING: i32 = 0;
++const POLL_INTERVAL: Duration = Duration::from_millis(50);
+ // A zero RUN result comes from a daemon that does not report tool status.
+ pub const RUN_SUCCEEDED: i32 = 1;
+ pub const RUN_FAILED: i32 = 2;
+@@ -124,6 +131,12 @@ enum Call {
+     Done,
+ }
+ 
++impl Default for Call {
++    fn default() -> Self {
++        Self::Input(BufferedInput::default())
++    }
++}
++
+ impl Call {
+     fn append(&mut self, data: &[u8], budget: &ByteBudget) -> Result<(), i32> {
+         let Self::Input(input) = self else {
+@@ -171,16 +184,36 @@ impl Call {
+     }
+ }
+ 
++/// RUN's status or errno.
++type Outcome = Result<i32, i32>;
++
++#[derive(Default)]
++struct Open {
++    call: Arc<Mutex<Call>>,
++    started: Option<Started>,
++}
++
++/// The open file's side of a call begun with START. Closing the file, which the kernel
++/// does for a killed process too, drops this and thereby cancels the call.
++struct Started {
++    outcome: oneshot::Receiver<Outcome>,
++    _caller: oneshot::Sender<()>,
++}
++
+ /// Linux's restricted ioctl framing is shared by the local and guest adapters.
+ #[derive(Default)]
+ pub struct Ioctls {
+-    calls: Mutex<HashMap<u64, Arc<Mutex<Call>>>>,
++    calls: Mutex<HashMap<u64, Open>>,
+     budget: ByteBudget,
+ }
+ 
+ pub enum Prepared {
+     Reply(Vec<u8>),
++    /// Reply with the outcome of the call.
+     Run(Run),
++    /// Reply at once, then execute the call.
++    Start(Run),
++    Status(i32),
+ }
+ 
+ pub struct Run {
+@@ -189,6 +222,7 @@ pub struct Run {
+     input: BufferedInput,
+     state: Arc<Mutex<Call>>,
+     budget: ByteBudget,
++    started: Option<(oneshot::Sender<Outcome>, oneshot::Receiver<()>)>,
+ }
+ 
+ impl Ioctls {
+@@ -225,10 +259,16 @@ impl Ioctls {
+         let state = {
+             let mut calls = self.calls.lock().unwrap();
+             vfs.validate_tool(ino, fh).map_err(errno)?;
+-            calls
+-                .entry(fh)
+-                .or_insert_with(|| Arc::new(Mutex::new(Call::Input(BufferedInput::default()))))
+-                .clone()
++            let open = calls.entry(fh).or_default();
++            if cmd == POLL && input.is_empty() && output == 0 {
++                let started = open.started.as_mut().ok_or(libc::EAGAIN)?;
++                return match started.outcome.try_recv() {
++                    Ok(outcome) => outcome.map(Prepared::Status),
++                    Err(oneshot::error::TryRecvError::Empty) => Ok(Prepared::Status(POLL_RUNNING)),
++                    Err(oneshot::error::TryRecvError::Closed) => Err(libc::EIO),
++                };
++            }
++            open.call.clone()
+         };
+         let mut call = state.lock().unwrap();
+         match cmd {
+@@ -245,6 +285,28 @@ impl Ioctls {
+                     input,
+                     state,
+                     budget: self.budget.clone(),
++                    started: None,
++                }))
++            }
++            START if input.is_empty() && output == 0 => {
++                let input = call.begin()?;
++                drop(call);
++                let (sender, outcome) = oneshot::channel();
++                let (caller, gone) = oneshot::channel();
++                // If the file has been closed meanwhile, this cancels the call.
++                if let Some(open) = self.calls.lock().unwrap().get_mut(&fh) {
++                    open.started = Some(Started {
++                        outcome,
++                        _caller: caller,
++                    });
++                }
++                Ok(Prepared::Start(Run {
++                    ino,
++                    fh,
++                    input,
++                    state,
++                    budget: self.budget.clone(),
++                    started: Some((sender, gone)),
+                 }))
+             }
+             NEXT if input.is_empty() && output as usize == FRAME => {
+@@ -256,13 +318,27 @@ impl Ioctls {
+ }
+ 
+ impl Run {
+-    pub async fn execute(self, vfs: &Vfs) -> Result<i32, i32> {
++    pub async fn execute(mut self, vfs: &Vfs) -> Result<i32, i32> {
++        let Some((outcome, gone)) = self.started.take() else {
++            return self.call(vfs, std::future::pending()).await;
++        };
++        let result = self
++            .call(vfs, async {
++                let _ = gone.await;
++            })
++            .await;
++        let _ = outcome.send(result);
++        result
++    }
++
++    async fn call(self, vfs: &Vfs, cancelled: impl Future<Output = ()>) -> Result<i32, i32> {
+         let Self {
+             ino,
+             fh,
+             input,
+             state,
+             budget,
++            ..
+         } = self;
+         let parsed = tokio::task::spawn_blocking(move || {
+             serde_json::from_slice(input.as_slice()).map_err(|_| input)
+@@ -279,7 +355,10 @@ impl Run {
+                 return Err(libc::EIO);
+             }
+         };
+-        let result = vfs.invoke(ino, fh, arguments).await.map_err(errno)?;
++        let result = vfs
++            .invoke(ino, fh, arguments, cancelled)
++            .await
++            .map_err(errno)?;
+         state.lock().unwrap().finish(result.bytes, &budget)?;
+         Ok(match result.status {
+             ToolStatus::Json => RUN_SUCCEEDED,
+@@ -300,13 +379,31 @@ fn ioctl(file: &File, cmd: u32, frame: Option<&mut [u8; FRAME]>) -> io::Result<i
+     Ok(result)
+ }
+ 
++/// Invoke once and wait for the outcome, where a signal can end the wait.
++fn run(file: &File) -> io::Result<i32> {
++    match ioctl(file, START, None) {
++        // An older daemon has refused START without invoking anything.
++        Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => return ioctl(file, RUN, None),
++        started => started?,
++    };
++    let mut interval = Duration::from_millis(1);
++    loop {
++        let status = ioctl(file, POLL, None)?;
++        if status != POLL_RUNNING {
++            return Ok(status);
++        }
++        std::thread::sleep(interval);
++        interval = (interval * 2).min(POLL_INTERVAL);
++    }
++}
++
+ /// Send one JSON object over the script's own fd and read the complete result and status.
+ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
+     let file = File::open(path).context("opening mounted tool")?;
+     for chunk in input.chunks(PAYLOAD) {
+         ioctl(&file, APPEND, Some(&mut frame(chunk))).context("appending ioctl arguments")?;
+     }
+-    let status = ioctl(&file, RUN, None).context("invoking mounted tool")?;
++    let status = run(&file).context("invoking mounted tool")?;
+     let mut bytes = Vec::new();
+     loop {
+         let mut buf = [0; FRAME];
+diff --git a/vfs/src/lib.rs b/vfs/src/lib.rs
+index 8314530..a14d48e 100644
+--- a/vfs/src/lib.rs
++++ b/vfs/src/lib.rs
+@@ -501,11 +501,13 @@ impl Vfs {
+         Ok(())
+     }
+ 
++    /// Call the tool once. If `cancelled` completes first, cancel the call on the server too.
+     pub async fn invoke(
+         &self,
+         ino: u64,
+         fh: u64,
+         arguments: Map<String, Value>,
++        cancelled: impl Future<Output = ()>,
+     ) -> Result<ToolOutput, FsError> {
+         self.validate_tool(ino, fh)?;
+         let node = self.node(ino)?;
+@@ -513,7 +515,14 @@ impl Vfs {
+             return Err(FsError::NotTool);
+         };
+         let backend = &self.backends[node.server];
+-        let result = mcp::call(&backend.client, &tool.name, arguments, self.tool_timeout).await;
++        let result = mcp::call(
++            &backend.client,
++            &tool.name,
++            arguments,
++            self.tool_timeout,
++            cancelled,
++        )
++        .await;
+         // A failed tool call may also have changed remote state.
+         backend.cache.clear();
+         Ok(result.unwrap_or_else(|error| ToolOutput {
+diff --git a/vfs/src/mcp.rs b/vfs/src/mcp.rs
+index b60394d..46a0fde 100644
+--- a/vfs/src/mcp.rs
++++ b/vfs/src/mcp.rs
+@@ -8,11 +8,11 @@ use anyhow::{Context, Result, bail, ensure};
+ use base64::{Engine as _, engine::general_purpose::STANDARD};
+ use rmcp::ClientHandler;
+ use rmcp::model::{
+-    CallToolRequest, CallToolRequestParams, ClientRequest, ContentBlock, CustomRequest,
+-    ListResourcesRequest, ListToolsRequest, PaginatedRequestParams, ProtocolVersion,
+-    ReadResourceRequest, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
+-    ResourceUpdatedNotificationParam, ServerNotification, ServerResult, SubscribeRequestParams,
+-    SubscriptionFilter, UnsubscribeRequestParams,
++    CallToolRequest, CallToolRequestParams, CancelledNotification, CancelledNotificationParam,
++    ClientRequest, ContentBlock, CustomRequest, ListResourcesRequest, ListToolsRequest,
++    PaginatedRequestParams, ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams,
++    ReadResourceResult, ResourceContents, ResourceUpdatedNotificationParam, ServerNotification,
++    ServerResult, SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
+ };
+ use rmcp::service::{
+     ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer, PeerRequestOptions,
+@@ -712,12 +712,39 @@ async fn request(
+     request: ClientRequest,
+     deadline: Duration,
+ ) -> Result<ServerResult, ServiceError> {
++    cancellable_request(client, request, deadline, std::future::pending()).await
++}
++
++async fn cancellable_request(
++    client: &Client,
++    request: ClientRequest,
++    deadline: Duration,
++    cancelled: impl Future<Output = ()>,
++) -> Result<ServerResult, ServiceError> {
++    let mut cancelled = std::pin::pin!(cancelled);
++    let reason = Some("caller went away".to_owned());
++    tokio::select! {
++        biased;
++        () = &mut cancelled => return Err(ServiceError::Cancelled { reason }),
++        () = std::future::ready(()) => {}
++    }
+     // Let rmcp cancel timed-out requests so their HTTP POST slots can be reused.
+-    client
++    let handle = client
+         .send_request_with_option(request, PeerRequestOptions::with_timeout(deadline))
+-        .await?
+-        .await_response()
+-        .await
++        .await?;
++    let id = handle.id.clone();
++    let mut response = std::pin::pin!(handle.await_response());
++    tokio::select! {
++        // A response that has arrived counts, even if the caller has gone.
++        biased;
++        response = &mut response => response,
++        () = &mut cancelled => {
++            let params = CancelledNotificationParam::new(Some(id), reason);
++            client.send_notification(CancelledNotification::new(params).into()).await?;
++            // rmcp ends the request with an error, or with a response that came first.
++            response.await
++        }
++    }
+ }
+ 
+ /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
+@@ -797,10 +824,13 @@ pub(crate) async fn call(
+     name: &str,
+     args: Map<String, Value>,
+     deadline: Duration,
++    cancelled: impl Future<Output = ()>,
+ ) -> Result<ToolOutput> {
+     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+-    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
++    let ServerResult::CallToolResult(result) =
++        cancellable_request(client, message, deadline, cancelled).await?
++    else {
+         return Err(ServiceError::UnexpectedResponse.into());
+     };
+     tokio::task::spawn_blocking(move || {
+@@ -827,6 +857,7 @@ pub(crate) async fn call(
+ mod tests {
+     use super::*;
+     use crate::tree::ROOT;
++    use std::future::pending;
+     use std::process::Stdio;
+     use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+     use tokio::process::{Child, ChildStdout, Command};
+@@ -900,9 +931,15 @@ mod tests {
+                 .await
+                 .unwrap();
+             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
+-            let result = call(service.peer(), "do_stuff", Map::new(), REQUEST_TIMEOUT)
+-                .await
+-                .unwrap();
++            let result = call(
++                service.peer(),
++                "do_stuff",
++                Map::new(),
++                REQUEST_TIMEOUT,
++                pending(),
++            )
++            .await
++            .unwrap();
+             assert_eq!(result.status, ToolStatus::Json);
+             assert_eq!(result.bytes, b"{}");
+             service.cancel().await.unwrap();
+@@ -983,7 +1020,7 @@ mod tests {
+                 .unwrap();
+             let client = service.peer();
+             let stalled = timeout(Duration::from_secs(10), lines.next_line());
+-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new(), REQUEST_TIMEOUT), stalled);
++            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new(), REQUEST_TIMEOUT, pending()), stalled);
+             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
+             let Err(error) = result else {
+                 panic!("expected the tool call to time out");
+@@ -993,12 +1030,48 @@ mod tests {
+             );
+ 
+             // The fixture is still holding the first POST before its headers.
+-            let result = call(client, "lookup", Map::new(), REQUEST_TIMEOUT).await.unwrap();
++            let result = call(client, "lookup", Map::new(), REQUEST_TIMEOUT, pending()).await.unwrap();
+             assert_eq!(result.bytes, b"{}");
+             service.cancel().await.unwrap();
+         });
+     }
+ 
++    #[tokio::test]
++    async fn streamable_http_cancellation_releases_the_post_slot() {
++        let (_server, mut lines, uri) = http_fixture(&["--stall-post"]).await;
++        let config = StreamableHttpClientTransportConfig::with_uri(uri)
++            .max_concurrent_requests(1)
++            .reinit_on_expired_session(false);
++        let transport = StreamableHttpClientTransport::with_client(
++            crate::http::BoundedHttpClient::new().unwrap(),
++            config,
++        );
++        let service = Cache::default()
++            .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
++            .await
++            .unwrap();
++        let client = service.peer();
++        let is_cancelled = |result: Result<ToolOutput>| {
++            matches!(
++                result.err().unwrap().downcast_ref::<ServiceError>(),
++                Some(ServiceError::Cancelled { .. })
++            )
++        };
++        // Cancelled before it was sent: the fixture must not see, and stall, this one.
++        let unsent = call(client, "do_stuff", Map::new(), TIMEOUT, async {}).await;
++        assert!(is_cancelled(unsent));
++        let stalled = async {
++            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("stalled"));
++        };
++        let result = call(client, "do_stuff", Map::new(), TIMEOUT, stalled);
++        assert!(is_cancelled(
++            timeout(REQUEST_TIMEOUT, result).await.unwrap()
++        ));
++        let result = call(client, "lookup", Map::new(), REQUEST_TIMEOUT, pending());
++        assert_eq!(result.await.unwrap().bytes, b"{}");
++        service.cancel().await.unwrap();
++    }
++
+     #[test]
+     fn omits_runtime_mime_larger_than_an_xattr() {
+         let resource = Resource {
+diff --git a/virtiofs/src/transport.rs b/virtiofs/src/transport.rs
+index f532a47..45219be 100644
+--- a/virtiofs/src/transport.rs
++++ b/virtiofs/src/transport.rs
+@@ -8,7 +8,7 @@ use fuse_backend_rs::abi::fuse_abi::{
+ use fuse_backend_rs::api::filesystem::FileSystem;
+ use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
+ use fuse_backend_rs::transport::{FuseBuf, Reader, VirtioFsWriter, Writer};
+-use mcpfs_ioctl::{FRAME, Prepared, RUN, Run};
++use mcpfs_ioctl::{FRAME, Prepared, RUN, Run, START};
+ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+ use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
+ use vhost::vhost_user::{Error as VhostError, Listener};
+@@ -242,8 +242,8 @@ impl Backend {
+             }
+             let mut input = [0; FRAME];
+             body.read_exact(&mut input[..in_size])?;
+-            // Take capacity before RUN seals the input so EAGAIN can be retried.
+-            let slot = if request.cmd == RUN && in_size == 0 && out_size == 0 {
++            // Take capacity before RUN or START seals the input so EAGAIN can be retried.
++            let slot = if [RUN, START].contains(&request.cmd) && in_size == 0 && out_size == 0 {
+                 let Ok(slot) = self.calls.clone().try_acquire_owned() else {
+                     return job.error(&header, libc::EAGAIN);
+                 };
+@@ -264,6 +264,23 @@ impl Backend {
+                     slot.expect("RUN has an execution slot"),
+                     Action::Invoke(run),
+                 )),
++                Ok(Prepared::Start(run)) => {
++                    let fs = self.fs.clone();
++                    self.fs.runtime.spawn(async move {
++                        let _slot = slot;
++                        let _ = run.execute(&fs.vfs).await;
++                    });
++                    job.reply(header.unique, Ok((IoctlOut::default(), &[][..])))
++                        .map(Dispatch::Done)
++                }
++                Ok(Prepared::Status(result)) => {
++                    let out = IoctlOut {
++                        result,
++                        ..Default::default()
++                    };
++                    job.reply(header.unique, Ok((out, &[][..])))
++                        .map(Dispatch::Done)
++                }
+                 Ok(Prepared::Reply(bytes)) => job
+                     .reply(header.unique, Ok((IoctlOut::default(), bytes.as_slice())))
+                     .map(Dispatch::Done),
+diff --git a/virtiofs/tests/vhost_user.rs b/virtiofs/tests/vhost_user.rs
+index 04231c3..2216521 100644
+--- a/virtiofs/tests/vhost_user.rs
++++ b/virtiofs/tests/vhost_user.rs
+@@ -15,7 +15,7 @@ use fuse_backend_rs::abi::fuse_abi::{
+     AttrOut, Dirent, EntryOut, GETATTR_FH, GetattrIn, GetxattrIn, InHeader, InitIn, InitOut,
+     IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader, ReadIn, ReleaseIn, SetattrIn,
+ };
+-use mcpfs_ioctl::{APPEND, FRAME, NEXT, RUN, RUN_SUCCEEDED};
++use mcpfs_ioctl::{APPEND, FRAME, NEXT, POLL, POLL_RUNNING, RUN, RUN_SUCCEEDED, START};
+ use vhost::vhost_user::message::{
+     VhostUserHeaderFlag, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
+ };
+@@ -661,6 +661,83 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
+     Ok(())
+ }
+ 
++#[test]
++fn releasing_a_started_call_cancels_only_that_call() -> Result<()> {
++    let directory = tempfile::Builder::new()
++        .prefix("mcpfs-vu-")
++        .tempdir_in("/tmp")?;
++    let socket = directory.path().join("device.sock");
++    let mut daemon = start_daemon(&socket, directory.path())?;
++    let mut guest = Guest::new(daemon.connect(&socket)?)?;
++    guest.init()?;
++    let tool = guest.lookup(ROOT, &["tools", "do_stuff"])?.nodeid;
++    let errno = |result: Result<(i32, Vec<u8>)>| {
++        let error = result.unwrap_err();
++        error.downcast_ref::<io::Error>().unwrap().raw_os_error()
++    };
++    let args = br#"{"foo":7}"#;
++    let mut frame = [0; FRAME];
++    frame[..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
++    frame[4..4 + args.len()].copy_from_slice(args);
++    let mut handles = Vec::new();
++    for _ in 0..9 {
++        let fh = guest.open(Opcode::Open, tool)?;
++        guest.ioctl(tool, fh, APPEND, &frame, 0)?;
++        assert_eq!(
++            errno(guest.ioctl(tool, fh, POLL, &[], 0)),
++            Some(libc::EAGAIN)
++        );
++        handles.push(fh);
++    }
++    let waiting = handles.pop().unwrap();
++    for &fh in &handles {
++        assert_eq!(guest.ioctl(tool, fh, START, &[], 0)?.0, 0);
++        assert_eq!(guest.ioctl(tool, fh, POLL, &[], 0)?.0, POLL_RUNNING);
++        assert_eq!(
++            errno(guest.ioctl(tool, fh, APPEND, &frame, 0)),
++            Some(libc::EALREADY)
++        );
++        assert_eq!(
++            errno(guest.ioctl(tool, fh, NEXT, &[], FRAME)),
++            Some(libc::EAGAIN)
++        );
++    }
++    // Every slot is taken until a cancelled call gives its own back, well before it times out.
++    assert_eq!(
++        errno(guest.ioctl(tool, waiting, START, &[], 0)),
++        Some(libc::EAGAIN)
++    );
++    let began = Instant::now();
++    guest.release(Opcode::Release, tool, handles.pop().unwrap())?;
++    while guest.ioctl(tool, waiting, START, &[], 0).is_err() {
++        ensure!(
++            began.elapsed() < Duration::from_secs(2),
++            "the call was not cancelled"
++        );
++        thread::sleep(Duration::from_millis(10));
++    }
++    handles.push(waiting);
++    std::fs::File::create(directory.path().join("release"))?;
++    for &fh in &handles {
++        let status = loop {
++            let status = guest.ioctl(tool, fh, POLL, &[], 0)?.0;
++            if status != POLL_RUNNING {
++                break status;
++            }
++            thread::sleep(Duration::from_millis(10));
++        };
++        assert_eq!(status, RUN_SUCCEEDED);
++        assert_eq!(
++            errno(guest.ioctl(tool, fh, START, &[], 0)),
++            Some(libc::EALREADY)
++        );
++        let (_, output) = guest.ioctl(tool, fh, NEXT, &[], FRAME)?;
++        assert_eq!(&output[4..4 + args.len()], args);
++    }
++    drop(guest);
++    daemon.wait_for_disconnect()
++}
++
+ #[test]
+ fn guest_open_capacity_recovers_after_release_and_destroy() -> Result<()> {
+     let directory = tempfile::Builder::new()

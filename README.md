@@ -44,6 +44,12 @@ credentials, a ContextBridge delegation, a URL query, or stdio `env` or `pass_en
 Set `"error_text": true` to show it (redact guardrails still apply), or `false` to
 withhold it from an upstream whose arguments or files hold a secret.
 
+## Experimental clients
+
+[`clients/mcpfs-bridge`](clients/mcpfs-bridge/README.md) is a prototype that lets
+stdio-only MCP clients, such as mcpfs, use OmniLink. It is not part of the gateway, and
+installing `omnilink-acp` does not install it.
+
 ## Development
 
 The [CI workflow](.github/workflows/ci.yml) runs the core, browser, sandbox,

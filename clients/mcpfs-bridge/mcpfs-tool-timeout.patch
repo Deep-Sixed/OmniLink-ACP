@@ -1,0 +1,156 @@
+diff --git a/README.md b/README.md
+index 7da8b1e..e40363e 100644
+--- a/README.md
++++ b/README.md
+@@ -195,7 +195,7 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
+ | RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
+ | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
+ 
+-The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
++The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. Set `MCPFS_TOOL_TIMEOUT` to whole seconds from 1 to 86400 when mounting to change the limit for tool calls. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
+ 
+ Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
+ 
+diff --git a/vfs/src/lib.rs b/vfs/src/lib.rs
+index 64cb1b8..8314530 100644
+--- a/vfs/src/lib.rs
++++ b/vfs/src/lib.rs
+@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, SystemTime};
+ 
++use anyhow::Context;
+ use serde_json::{Map, Value, json};
+ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+ 
+@@ -198,6 +199,21 @@ pub struct Vfs {
+     open_budget: Option<OpenBudget>,
+     next: AtomicU64,
+     mounted: SystemTime,
++    tool_timeout: Duration,
++}
++
++/// The limit of one tool call: whole seconds from `MCPFS_TOOL_TIMEOUT`, or the default.
++fn tool_timeout(setting: Option<&OsStr>) -> anyhow::Result<Duration> {
++    let Some(setting) = setting else {
++        return Ok(mcp::REQUEST_TIMEOUT);
++    };
++    setting
++        .to_str()
++        .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
++        .and_then(|text| text.parse().ok())
++        .filter(|seconds| (1..=86400).contains(seconds))
++        .map(Duration::from_secs)
++        .context("MCPFS_TOOL_TIMEOUT must be whole seconds from 1 to 86400")
+ }
+ 
+ impl Vfs {
+@@ -207,6 +223,7 @@ impl Vfs {
+         helper: &Path,
+         limits: Option<OpenLimits>,
+     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
++        let tool_timeout = tool_timeout(std::env::var_os("MCPFS_TOOL_TIMEOUT").as_deref())?;
+         let open_budget = if let Some(limits) = limits {
+             anyhow::ensure!(
+                 limits.handles <= Semaphore::MAX_PERMITS
+@@ -236,6 +253,7 @@ impl Vfs {
+             open_budget,
+             next: AtomicU64::new(1),
+             mounted: SystemTime::now(),
++            tool_timeout,
+         };
+         Ok((Arc::new(vfs), sessions))
+     }
+@@ -495,7 +513,7 @@ impl Vfs {
+             return Err(FsError::NotTool);
+         };
+         let backend = &self.backends[node.server];
+-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
++        let result = mcp::call(&backend.client, &tool.name, arguments, self.tool_timeout).await;
+         // A failed tool call may also have changed remote state.
+         backend.cache.clear();
+         Ok(result.unwrap_or_else(|error| ToolOutput {
+@@ -511,6 +529,27 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn tool_timeout_is_bounded_whole_seconds() {
++        let seconds = |text: &str| tool_timeout(Some(OsStr::new(text)));
++        assert_eq!(tool_timeout(None).unwrap(), Duration::from_secs(5));
++        assert_eq!(seconds("1").unwrap(), Duration::from_secs(1));
++        assert_eq!(seconds("86400").unwrap(), Duration::from_secs(86400));
++        for bad in [
++            "",
++            "0",
++            "-1",
++            "+5",
++            " 5",
++            "5s",
++            "1.5",
++            "86401",
++            "99999999999999999999",
++        ] {
++            assert!(seconds(bad).is_err(), "{bad:?}");
++        }
++    }
++
+     #[test]
+     fn older_fetch_cannot_rollback_resource_attributes() {
+         let started = Instant::now();
+diff --git a/vfs/src/mcp.rs b/vfs/src/mcp.rs
+index 60eeb2c..b60394d 100644
+--- a/vfs/src/mcp.rs
++++ b/vfs/src/mcp.rs
+@@ -40,7 +40,7 @@ use crate::{ToolOutput, ToolStatus};
+ const SKILLS: &str = "io.modelcontextprotocol/skills";
+ const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
+ const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
+-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
++pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+ const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
+ pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
+ pub(crate) type Client = Peer<RoleClient>;
+@@ -796,11 +796,11 @@ pub(crate) async fn call(
+     client: &Client,
+     name: &str,
+     args: Map<String, Value>,
++    deadline: Duration,
+ ) -> Result<ToolOutput> {
+     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
+     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
+-    else {
++    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
+         return Err(ServiceError::UnexpectedResponse.into());
+     };
+     tokio::task::spawn_blocking(move || {
+@@ -900,7 +900,9 @@ mod tests {
+                 .await
+                 .unwrap();
+             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
+-            let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
++            let result = call(service.peer(), "do_stuff", Map::new(), REQUEST_TIMEOUT)
++                .await
++                .unwrap();
+             assert_eq!(result.status, ToolStatus::Json);
+             assert_eq!(result.bytes, b"{}");
+             service.cancel().await.unwrap();
+@@ -981,7 +983,7 @@ mod tests {
+                 .unwrap();
+             let client = service.peer();
+             let stalled = timeout(Duration::from_secs(10), lines.next_line());
+-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new()), stalled);
++            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new(), REQUEST_TIMEOUT), stalled);
+             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
+             let Err(error) = result else {
+                 panic!("expected the tool call to time out");
+@@ -991,7 +993,7 @@ mod tests {
+             );
+ 
+             // The fixture is still holding the first POST before its headers.
+-            let result = call(client, "lookup", Map::new()).await.unwrap();
++            let result = call(client, "lookup", Map::new(), REQUEST_TIMEOUT).await.unwrap();
+             assert_eq!(result.bytes, b"{}");
+             service.cancel().await.unwrap();
+         });
