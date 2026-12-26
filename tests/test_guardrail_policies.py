@@ -265,3 +265,38 @@ async def test_the_management_api_administers_guardrails_in_registry_mode(plane)
     changes = [e for e in plane.runtime.registry.audit.events('admin.change')
                if json.loads(e['detail']).get('action', '').startswith('guardrail.')]
     assert [json.loads(e['detail'])['action'] for e in changes] == ['guardrail.put', 'guardrail.delete']
+
+
+async def test_guardrail_changes_keep_their_actions_in_the_audit_export(plane):
+    """The export validates ``action`` against the values the code writes: an
+    ``admin.change`` action, or the policy kind a ``guardrail.*`` event records."""
+    await _migrate(plane)
+    body = {'kind': 'argument', 'capabilities': ['mcp:mock/echo'], 'argument': '/value', 'deny': ['*boom*']}
+    assert (await plane.call('PUT', '/guardrails/no-boom', json=body)).status_code == 200
+    assert (await plane.call('PUT', '/clients/alice/profile', json={'profile': 'compact'})).status_code == 200
+    assert (await plane.call('DELETE', '/guardrails/no-boom')).status_code == 200
+    events = (await plane.call('GET', '/audit?limit=500', role='viewer')).json()['events']
+    changes = [e['detail'].get('action') for e in events if e['kind'] == 'admin.change']
+    assert changes[-3:] == ['guardrail.put', 'client.profile', 'guardrail.delete']
+    created = [e for e in events if e['kind'] == 'guardrail.created'][-1]
+    assert created['detail']['action'] == 'argument'
+
+
+async def test_guardrail_names_are_exported_even_after_deletion(plane):
+    """A guardrail name is exported when it names a policy the registry holds or held: one
+    a ``guardrail.created`` event recorded. Any other value under that key is dropped."""
+    await _migrate(plane)
+    body = {'kind': 'argument', 'capabilities': ['mcp:mock/echo'], 'argument': '/value', 'deny': ['*boom*']}
+    assert (await plane.call('PUT', '/guardrails/no-boom', json=body)).status_code == 200
+    assert (await plane.call('PUT', '/guardrails/no-boom', json={**body, 'deny': ['*bang*']})).status_code == 200
+    assert (await plane.call('DELETE', '/guardrails/no-boom')).status_code == 200
+    with plane.runtime.store.transaction() as conn:                      # a value no policy ever had
+        plane.runtime.registry.audit.write(conn, 'guardrail.changed', guardrail='sk-not-a-policy')
+    events = (await plane.call('GET', '/audit?limit=500', role='viewer')).json()['events']
+    named = {(e['kind'], e['detail'].get('guardrail')) for e in events if e['kind'].startswith('guardrail.')}
+    assert {('guardrail.created', 'no-boom'), ('guardrail.changed', 'no-boom'), ('guardrail.deleted', 'no-boom'),
+            ('guardrail.changed', None)} <= named
+    changes = [e['detail'] for e in events if e['kind'] == 'admin.change'
+               and e['detail'].get('action', '').startswith('guardrail.')]
+    assert [(d['action'], d.get('guardrail')) for d in changes] == [
+        ('guardrail.put', 'no-boom'), ('guardrail.put', 'no-boom'), ('guardrail.delete', 'no-boom')]

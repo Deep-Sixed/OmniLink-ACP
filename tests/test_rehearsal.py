@@ -284,3 +284,9 @@ def test_a_database_with_an_earlier_vault_schema_13_is_refused_untouched(tmp_pat
     assert conn.execute('PRAGMA user_version').fetchone()[0] == 13
     conn.close()
     assert not (tmp_path / 'other.db.backups').exists()
+
+
+def test_schema_numbers_are_unique_and_have_no_gap():
+    """Each branch adds the next number. A number used twice, or one that skips another
+    branch's, leaves databases that never run the migrations they missed."""
+    assert [v for v, _ in MIGRATIONS] == list(range(1, LATEST + 1))

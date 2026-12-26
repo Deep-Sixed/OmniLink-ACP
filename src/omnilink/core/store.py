@@ -779,6 +779,79 @@ WHEN OLD.state IN ('denied', 'released', 'expired')
   OR NEW.created_at IS NOT OLD.created_at OR NEW.expires_at IS NOT OLD.expires_at
 BEGIN SELECT RAISE(ABORT, 'a held vault operation cannot be changed this way'); END;
 """),
+    (16, """
+-- Mission profiles: reusable, administrator-defined sets of permissions assigned to
+-- principals. A profile's content lives in immutable versions; editing a profile adds
+-- a version. Every allow in a version is bound to the authority an administrator
+-- reviewed (as grants are), so a profile never carries a capability past a change.
+-- A retired profile is frozen: it can no longer be edited, assigned or brought back.
+CREATE TABLE mission_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'retired')),
+    current_version INTEGER NOT NULL CHECK (current_version >= 1),
+    duplicated_from TEXT,               -- '<profile id>@<version>' it was copied from, if any
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX mission_profiles_name ON mission_profiles(name);
+CREATE TRIGGER mission_profiles_retirement_final BEFORE UPDATE ON mission_profiles
+WHEN OLD.state = 'retired'
+BEGIN SELECT RAISE(ABORT, 'a retired profile stays retired'); END;
+CREATE TRIGGER mission_profiles_no_delete BEFORE DELETE ON mission_profiles
+BEGIN SELECT RAISE(ABORT, 'profiles are retired, never deleted'); END;
+
+CREATE TABLE mission_profile_versions (
+    profile_id TEXT NOT NULL REFERENCES mission_profiles(id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    definition TEXT NOT NULL,           -- canonical JSON: allows (with authority), denies, devices, templates
+    digest TEXT NOT NULL,               -- SHA-256 of definition
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, version)
+);
+CREATE TRIGGER mission_profile_versions_no_update BEFORE UPDATE ON mission_profile_versions
+BEGIN SELECT RAISE(ABORT, 'profile versions are immutable'); END;
+CREATE TRIGGER mission_profile_versions_no_delete BEFORE DELETE ON mission_profile_versions
+BEGIN SELECT RAISE(ABORT, 'profile versions are immutable'); END;
+CREATE TRIGGER mission_profile_versions_no_replace BEFORE INSERT ON mission_profile_versions
+WHEN EXISTS (SELECT 1 FROM mission_profile_versions WHERE profile_id = NEW.profile_id AND version = NEW.version)
+BEGIN SELECT RAISE(ABORT, 'profile versions are immutable'); END;
+
+-- An assignment gives one principal one profile, at the version an administrator
+-- approved for it. Restrictions in later versions apply at once; additions wait until
+-- the assignment is approved again. ``restrictions`` narrows the assignment for this
+-- principal only. Revocation is final; assigning again replaces the active one.
+CREATE TABLE mission_profile_assignments (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES mission_profiles(id),
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    approved_version INTEGER NOT NULL,
+    restrictions TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
+    reason TEXT,
+    assigned_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (profile_id, approved_version) REFERENCES mission_profile_versions(profile_id, version)
+);
+CREATE UNIQUE INDEX mission_profile_assignments_active ON mission_profile_assignments(profile_id, principal_id)
+    WHERE state = 'active';
+CREATE INDEX mission_profile_assignments_by_principal ON mission_profile_assignments(principal_id);
+CREATE TRIGGER mission_profile_assignments_revocation_final BEFORE UPDATE ON mission_profile_assignments
+WHEN OLD.state = 'revoked'
+BEGIN SELECT RAISE(ABORT, 'a revoked assignment stays revoked'); END;
+
+-- Individual principal restrictions: explicit denies and device limits that apply to
+-- everything the principal holds (its own grants, its groups' and its profiles').
+CREATE TABLE principal_restrictions (
+    principal_id TEXT PRIMARY KEY REFERENCES principals(id),
+    restrictions TEXT NOT NULL,         -- canonical JSON: deny targets, device limits
+    updated_by TEXT,
+    updated_at TEXT NOT NULL
+);
+"""),
 ]
 
 
@@ -810,7 +883,9 @@ REQUIRED = {
               "principal_credentials", "provider_accounts", "client_registrations", "worker_instances",
               "agent_profile_revisions", "identity_migration_runs", "identity_associations",
               "vault_identities", "vault_grants", "vault_names", "vault_limits", "vault_switch",
-              "vault_held"},
+              "vault_held",
+              "mission_profiles", "mission_profile_versions", "mission_profile_assignments",
+              "principal_restrictions"},
     "trigger": {"audit_events_no_update", "audit_events_no_delete", "audit_events_no_replace",
                 "task_events_no_update", "task_events_no_delete", "task_events_no_replace",
                 "config_state_one_way", "config_state_no_delete", "admins_token_not_a_client",
@@ -831,10 +906,14 @@ REQUIRED = {
                 "identity_associations_revocation_final", "identity_associations_no_delete",
                 "identity_associations_no_replace", "identity_associations_immutable_fields",
                 "identity_associations_active_valid_insert",
-                "identity_associations_active_valid_update", "vault_switch_no_delete", "vault_held_final"},
+                "identity_associations_active_valid_update", "vault_switch_no_delete", "vault_held_final",
+              "mission_profiles_retirement_final", "mission_profiles_no_delete",
+              "mission_profile_versions_no_update", "mission_profile_versions_no_delete",
+              "mission_profile_versions_no_replace", "mission_profile_assignments_revocation_final"},
     "index": {"upstreams_active_namespace", "grants_by_subject", "tasks_upstream_ref", "tasks_request_id",
               "delegations_active", "principal_credentials_active", "identity_associations_current",
-              "vault_grants_one", "vault_held_by_state"},
+              "vault_grants_one", "vault_held_by_state",
+              "mission_profiles_name", "mission_profile_assignments_active"},
 }
 # Columns a migration adds to a table that existed before it, as (schema, table, column).
 # The names in REQUIRED cannot show that such a migration ran. Development branches used
@@ -867,7 +946,13 @@ EXACT = {"audit_events_no_update", "audit_events_no_delete", "audit_events_no_re
          "identity_associations_no_delete", "identity_associations_no_replace",
          "identity_associations_immutable_fields", "identity_associations_active_valid_insert",
          "identity_associations_active_valid_update", "vault_grants_one", "vault_switch_no_delete",
-         "vault_held_final"}
+         "vault_held_final",
+              # Mission profiles: immutable versions, final retirement and revocation, one
+              # active assignment per (profile, principal), unique names.
+              "mission_profiles_name", "mission_profiles_retirement_final", "mission_profiles_no_delete",
+              "mission_profile_versions_no_update", "mission_profile_versions_no_delete",
+              "mission_profile_versions_no_replace", "mission_profile_assignments_active",
+              "mission_profile_assignments_revocation_final"}
 
 
 def _create_exclusive(path: Path) -> None:

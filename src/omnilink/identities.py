@@ -268,7 +268,7 @@ def plan(store, the_plan: Plan) -> Report:
 
 
 def plan_database(database: str | Path, the_plan: Plan) -> Report:
-    """Genuinely read-only dry run against a database file (schema 10 or 11).
+    """Genuinely read-only dry run against a database file (schema 10 or later).
 
     Never upgrades the schema, never creates backups, and never writes to the database.
     """

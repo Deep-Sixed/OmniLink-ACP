@@ -5,11 +5,13 @@ A call is allowed only if all of these hold:
 1. the principal exists, is enabled and has not expired;
 2. the capability is in the current catalogue of an active, enabled upstream, and
    that catalogue was discovered against the upstream's current revision;
-3. no active deny matches the principal or any of its groups, on the capability or
-   on the upstream's namespace (deny takes precedence; groups never escalate);
+3. no active deny matches the principal or any of its groups, mission profiles or
+   individual restrictions, on the capability or on the upstream's namespace (deny
+   takes precedence; groups and profiles never escalate);
 4. an active allow grants access to the upstream, bound to its current ID and revision;
 5. an active allow grants the capability, bound to the current upstream ID and
-   revision, the current capability revision and its current activation;
+   revision, the current capability revision and its current activation (an allow
+   from a mission profile is bound and checked exactly like a grant);
 6. the capability's required scopes are covered by the scopes on those allows;
 7. the upstream's delegation contract, if it requires one, permits the call.
 
@@ -41,6 +43,7 @@ from typing import Callable, Protocol
 
 from ..capabilities import CapabilityError, parse_agent_id, parse_capability
 from .model import Binding, Decision, same_authority
+from .profiles import policy_rows
 from .registry import CURRENT_CAPABILITIES, Registry, agent_catalogue
 
 CACHE_LIMIT = 10_000
@@ -76,12 +79,17 @@ def _active_principal(conn, principal_id: str) -> str | None:
 
 
 def _grants(conn, principal_id: str) -> list:
+    """Every active grant of the principal and its groups, and the permissions and
+    restrictions of its mission profiles in the same shape (``profiles.policy_rows``):
+    their allows are bound to reviewed authority and checked here exactly like a grant's,
+    and their denies take precedence like any deny."""
     groups = [r["group_id"] for r in conn.execute(
         "SELECT group_id FROM group_members WHERE principal_id = ?", (principal_id,))]
     subjects = [("principal", principal_id)] + [("group", g) for g in groups]
     clause = " OR ".join("(subject_kind = ? AND subject_id = ?)" for _ in subjects)
     params = tuple(v for pair in subjects for v in pair)
-    return conn.execute(f"SELECT * FROM grants WHERE state = 'active' AND ({clause})", params).fetchall()
+    rows = conn.execute(f"SELECT * FROM grants WHERE state = 'active' AND ({clause})", params).fetchall()
+    return rows + policy_rows(conn, principal_id)
 
 
 class Evaluator:

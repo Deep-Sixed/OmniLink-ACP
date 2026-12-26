@@ -60,6 +60,13 @@ vault and cross-SDK tests on GitHub-hosted Ubuntu machines. It includes the
 system dependencies and test commands for each group. The OpenBao helpers
 under `deploy/` support integration tests and use example addresses.
 
+Mission profiles are reusable, administrator-defined sets of permissions (upstreams,
+capabilities and agents bound to reviewed authority, explicit denies, ContextBridge device
+limits and scope templates), versioned and assigned to principals, with individual
+restrictions and permission mirroring between principals. Every change is planned first, and
+one that expands anyone's permissions commits only with the review token of its exact plan;
+see [Mission profiles](docs/mission-profiles.md).
+
 See the [collaboration contracts](docs/agent-collaboration-contracts.md)
 for the versioned JSON schemas. This project is alpha software.
 
