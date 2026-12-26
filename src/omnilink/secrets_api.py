@@ -567,14 +567,17 @@ def shared(runtime: Any) -> Secrets:
         return found
 
 
-async def serve(runtime: Any, sock, tls: Any = None) -> None:
-    """Serve the secrets API on its own socket until cancelled."""
+async def serve(runtime: Any, sock, tls: Any = None, guard: Any = None) -> None:
+    """Serve the secrets API on its own socket until cancelled. ``guard`` is the
+    process's connection admission (``listeners.ConnectionGuard``)."""
     import uvicorn
 
+    from .listeners import ConnectionGuard
     from .tls import uvicorn_tls
+    guard = guard if guard is not None else ConnectionGuard.for_process()
     secrets = shared(runtime)
     config = uvicorn.Config(app(runtime, secrets), log_level="warning", lifespan="off", access_log=False,
-                            **uvicorn_tls(tls))
+                            **guard.options(uvicorn_tls(tls)))
     try:
         await uvicorn.Server(config).serve(sockets=[sock])
     finally:
