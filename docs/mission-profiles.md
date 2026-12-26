@@ -38,18 +38,20 @@ They beat every allow, whatever its source: a principal's own grants, its groups
 profile's. Groups and profiles never escalate.
 
 **Restrictions at once, additions after review.** What an assignment gives is computed from
-the version approved for it *and* the profile's current version:
+the version approved for it and every later one, up to the profile's current version:
 
 | Part | Effect |
 | --- | --- |
-| Allows | Only those in both versions, with the same target and authority; scopes are the intersection |
-| Denies | Those of either version |
-| Device limits | The intersection of both versions' (and of the assignment's own) |
+| Allows | Only those in all of these versions, with the same target and authority; scopes are the intersection |
+| Denies | Those of any of them |
+| Device limits | The intersection of all of theirs (and of the assignment's own) |
 
 So editing a profile can only take away from the principals already assigned it, and does
 so at once. What a new version adds reaches each of them only when its assignment is approved
 for that version (`upgrade`), which is an expansion and needs review. An older version can
-never give more than the current one. Every edit is also checked: an edit that would expand
+never give more than the current one. Undoing a restriction works the same way: if version 2
+took a permission away by mistake and version 3 puts it back, the assigned principals get it
+back when version 3 is approved for them. Every edit is also checked: an edit that would expand
 any assigned principal is refused and rolled back (it cannot happen by construction; the check
 guards the construction).
 
@@ -107,6 +109,10 @@ A definition, as sent to the API. The form `GET /profiles/{name}` returns is acc
   access alone.
 - `deny` takes namespaces, capability IDs and agent IDs (an agent is denied by its namespace).
 - `devices` limits, per ContextBridge namespace, the devices a holder may name; `[]` permits none.
+  A limit on a namespace that is not a registered ContextBridge upstream (a mistyped one, or one
+  not registered yet) is kept but limits nothing until such an upstream has that name: creating,
+  editing and reading the profile list it in `device_limits_not_applied`, and plans and
+  permissions report the conflict `device_limit_not_applied`.
 - A template's devices must be within the profile's own device limits.
 - Bounds: 256 allows, 256 denies, 32 namespaces of devices, 64 devices, 32 scopes, a
   description of 500 characters without control characters.
@@ -155,7 +161,8 @@ A plan, per affected client:
 
 Addition kinds: `allow`, `scopes`, `deny_removed`, `devices` (a device added or a limit
 removed). Restriction kinds: `allow_removed`, `scopes_removed`, `deny`, `devices`. Conflict
-kinds: `explicit_deny` (deny wins), `device_limits_differ`, `no_device_permitted`. Sources:
+kinds: `explicit_deny` (deny wins), `device_limits_differ`, `no_device_permitted`,
+`device_limit_not_applied` (no ContextBridge upstream has that name). Sources:
 `direct`, `group:<id>`, `profile:<name>@<approved version>`, `restrictions`. `effective` is
 informational and not part of the review (it depends on state a plan does not change, such as
 an upstream being enabled).
@@ -270,9 +277,9 @@ from every earlier schema and its rollback.
 
 | Required validation | Tests |
 | --- | --- |
-| Privilege escalation prevention | `test_an_expansion_commits_only_with_the_review_of_its_exact_plan`, `test_a_review_is_refused_once_what_it_reviewed_has_changed`, `test_editing_a_profile_never_expands_an_assigned_principal`, `test_an_older_version_never_gives_more_than_the_current_one`, `test_lifting_a_deny_or_restriction_is_a_reviewed_expansion`, `test_held_authority_counts_even_while_it_cannot_be_used`, `test_a_profile_binds_only_the_authority_an_administrator_reviewed`, `test_a_tampered_version_fails_closed`, `test_an_expansion_on_a_stale_catalogue_is_refused` |
+| Privilege escalation prevention | `test_an_expansion_commits_only_with_the_review_of_its_exact_plan`, `test_a_review_is_refused_once_what_it_reviewed_has_changed`, `test_editing_a_profile_never_expands_an_assigned_principal`, `test_a_mistaken_restriction_can_be_undone_and_waits_for_approval`, `test_an_older_version_never_gives_more_than_the_current_one`, `test_lifting_a_deny_or_restriction_is_a_reviewed_expansion`, `test_held_authority_counts_even_while_it_cannot_be_used`, `test_a_profile_binds_only_the_authority_an_administrator_reviewed`, `test_a_tampered_version_fails_closed`, `test_an_expansion_on_a_stale_catalogue_is_refused` |
 | Profile inheritance | `test_a_principal_holds_the_union_of_its_profiles_through_the_one_evaluator`, `test_authority_already_held_is_not_an_addition`, `test_scopes_from_profiles_meet_required_scopes_and_narrow_with_versions`, `test_assignment_restrictions_only_narrow_one_principals_assignment` |
-| Conflicting permissions | `test_an_explicit_deny_wins_over_every_allow_and_is_reported`, `test_device_limits_intersect_and_disagreements_are_reported`, `test_mirroring_reports_conflicts_and_never_overrides_the_targets_own_state` |
+| Conflicting permissions | `test_an_explicit_deny_wins_over_every_allow_and_is_reported`, `test_device_limits_intersect_and_disagreements_are_reported`, `test_a_device_limit_that_limits_nothing_is_reported`, `test_mirroring_reports_conflicts_and_never_overrides_the_targets_own_state` |
 | Revocation propagation | `test_restrictions_in_a_new_version_reach_every_assigned_principal_at_once`, `test_retiring_stops_allows_at_once_and_keeps_denies_until_unassigned`, `test_revocation_reaches_running_work`, `test_a_profile_lifecycle_with_reviewed_assignment` (over MCP) |
 | Stale capability revisions | `test_a_changed_capability_is_stale_in_every_profile_until_a_version_binds_it_again`, `test_a_capability_that_disappears_and_returns_identically_stays_stale`, `test_a_material_upstream_change_makes_its_profile_entries_stale` |
 | Transactional rollback | `test_a_batch_is_applied_atomically`, `test_a_failed_mirror_leaves_the_target_untouched`, `test_invalid_batches_are_refused_whole`, `test_a_preview_never_reaches_the_evaluators_cache` |

@@ -245,6 +245,31 @@ def test_editing_a_profile_never_expands_an_assigned_principal(w):
         assert device_limit(conn, 'alice', 'cb') == {'laptop', 'desk'}
 
 
+def test_a_mistaken_restriction_can_be_undone_and_waits_for_approval(w):
+    w.reg.register_upstream('cb', 'mcp', {'transport': 'contextbridge', 'url': 'https://cb.example/mcp'})
+    w.create('research', S, F, devices={'cb': ['laptop', 'desk']})
+    w.assign('research', 'alice')
+    first = {'allow': [w.entry(S), w.entry(F)], 'devices': {'cb': ['laptop', 'desk']}}
+    w.profiles.update('research', {'allow': [w.entry(S)], 'deny': [X], 'devices': {'cb': ['laptop']}})     # a mistake
+    allow_direct(w, 'alice', X, scopes=('docs:write',))
+    undone = w.profiles.update('research', first)
+    assert undone['version'] == 3 and undone['principals'] == {'alice': {'restrictions': [], 'stale': []}}
+    # Undone for new assignments; for alice each part comes back only once version 3 is approved.
+    assert not w.allowed('alice', F) and not w.allowed('alice', X)
+    with w.store.snapshot() as conn:
+        assert device_limit(conn, 'alice', 'cb') == {'laptop'}
+    plan = w.profiles.preview([{'op': 'upgrade', 'profile': 'research', 'client': 'alice'}])
+    assert sorted((a['change'], a.get('target', a.get('namespace'))) for a in plan['principals']['alice']['additions']) \
+        == [('allow', F), ('deny_removed', X), ('devices', 'cb')]
+    # Approving version 1 again does not skip the restriction made since.
+    w.assign('research', 'bob', version=1)
+    assert not w.allowed('bob', F)
+    w.apply({'op': 'upgrade', 'profile': 'research', 'client': 'alice'})
+    assert w.allowed('alice', F) and w.allowed('alice', X)
+    with w.store.snapshot() as conn:
+        assert device_limit(conn, 'alice', 'cb') == {'laptop', 'desk'}
+
+
 def test_an_older_version_never_gives_more_than_the_current_one(w):
     w.create('research', S, F)
     w.profiles.update('research', {'allow': [w.entry(S)]})
@@ -372,7 +397,22 @@ def test_an_explicit_deny_wins_over_every_allow_and_is_reported(w):
     assert w.ev.decide('bob', 'a2a:helper').reason == 'explicit deny'
 
 
+def test_a_device_limit_that_limits_nothing_is_reported(w):
+    # docs is an upstream without devices; cb is not registered (yet), or is mistyped.
+    made = w.profiles.create('field', {'devices': {'docs': ['laptop'], 'cb': ['laptop']}})
+    assert made['device_limits_not_applied'] == ['cb', 'docs'] == w.profiles.get('field')['device_limits_not_applied']
+    change = [{'op': 'restrict', 'client': 'alice', 'restrictions': {'devices': {'cb': ['laptop']}}}]
+    warning = {'conflict': 'device_limit_not_applied', 'namespace': 'cb', 'limited_by': ['restrictions']}
+    assert w.profiles.preview(change)['principals']['alice']['conflicts'] == [warning]
+    assert w.profiles.apply(change)['principals']['alice']['conflicts'] == [warning]        # needs no preview: told here too
+    assert w.profiles.permissions('alice')['conflicts'] == [warning]
+    w.reg.register_upstream('cb', 'mcp', {'transport': 'contextbridge', 'url': 'https://cb.example/mcp'})
+    assert w.profiles.permissions('alice')['conflicts'] == []                               # now it applies
+    assert w.profiles.update('field', {'devices': {'cb': ['laptop']}})['device_limits_not_applied'] == []
+
+
 def test_device_limits_intersect_and_disagreements_are_reported(w):
+    w.reg.register_upstream('cb', 'mcp', {'transport': 'contextbridge', 'url': 'https://cb.example/mcp'})
     w.profiles.create('field', {'devices': {'cb': ['laptop', 'desk']}})
     w.profiles.create('travel', {'devices': {'cb': ['laptop']}})
     w.profiles.create('lab', {'devices': {'cb': ['rig']}})

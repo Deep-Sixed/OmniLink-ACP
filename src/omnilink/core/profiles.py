@@ -23,15 +23,17 @@ Duplicating copies a version into a new profile; retiring freezes a profile for 
 once; its denies and device limits stay until each assignment is removed).
 
 **Assignments are pinned to the version approved for them.** What an assignment gives
-is computed from the version approved for it *and* the profile's current version:
+is computed from the version approved for it and every later one, up to the profile's
+current version:
 
-- allows: only those in both (same target and authority), with the scopes both give;
-- denies: those of either;
-- device limits: the intersection of both.
+- allows: only those in all of them (same target and authority), with the scopes all give;
+- denies: those of any;
+- device limits: the intersection of all.
 
 So restrictions in a new version reach every assigned principal at once, and additions
 reach none until the assignment is approved again (``upgrade``), which is a reviewed
-expansion. An assignment can also be narrowed for one principal (``restrictions``:
+expansion. Undoing a restriction is an addition too: a version that puts back what an
+earlier one took away gives it to no assigned principal until then. An assignment can also be narrowed for one principal (``restrictions``:
 ``exclude`` targets, an allowlist of ``namespaces``, tighter ``devices``).
 
 **Individual principal restrictions** (``restrict``) apply to everything a principal
@@ -430,17 +432,19 @@ def _intersect(*maps: dict) -> dict[str, frozenset[str]]:
     return out
 
 
-def _assignment(approved: Definition, current: Definition, active: bool,
-                restrictions: AssignmentRestrictions, source: str) -> Contribution:
+def _assignment(versions: list[Definition], active: bool, restrictions: AssignmentRestrictions,
+                source: str) -> Contribution:
+    """``versions``: the approved version and every later one. Each can only take away, so
+    a version that undoes an earlier restriction gives nothing back by itself."""
     allows = {}
     if active:
-        for key, (authority, scopes) in approved.allows.items():
-            now_ = current.allows.get(key)
-            if now_ is None or now_[0] != authority or restrictions.excludes(*key):
+        for key, (authority, scopes) in versions[0].allows.items():
+            found = [v.allows.get(key) for v in versions]
+            if any(f is None or f[0] != authority for f in found) or restrictions.excludes(*key):
                 continue
-            allows[key] = (authority, tuple(sorted(set(scopes) & set(now_[1]))))
-    return Contribution(source, allows, approved.denies | current.denies,
-                        _intersect(approved.devices, current.devices, restrictions.devices))
+            allows[key] = (authority, tuple(sorted(set(scopes).intersection(*(f[1] for f in found)))))
+    return Contribution(source, allows, frozenset().union(*(v.denies for v in versions)),
+                        _intersect(*(v.devices for v in versions), restrictions.devices))
 
 
 def contributions(conn, principal_id: str) -> list[Contribution]:
@@ -450,10 +454,9 @@ def contributions(conn, principal_id: str) -> list[Contribution]:
             "SELECT a.approved_version, a.restrictions, p.id AS profile_id, p.name, p.state, p.current_version"
             " FROM mission_profile_assignments a JOIN mission_profiles p ON p.id = a.profile_id"
             " WHERE a.principal_id = ? AND a.state = 'active' ORDER BY p.name", (principal_id,)).fetchall():
-        approved = _version(conn, r["profile_id"], r["approved_version"])
-        current = approved if r["current_version"] == r["approved_version"] else \
-            _version(conn, r["profile_id"], r["current_version"])
-        out.append(_assignment(approved, current, r["state"] == "active",
+        versions = [_version(conn, r["profile_id"], v)
+                    for v in range(r["approved_version"], r["current_version"] + 1)]
+        out.append(_assignment(versions, r["state"] == "active",
                                _cached(r["restrictions"], parse_assignment_restrictions),
                                f"profile:{r['name']}@{r['approved_version']}"))
     row = conn.execute("SELECT restrictions FROM principal_restrictions WHERE principal_id = ?",
@@ -501,6 +504,19 @@ class AuthoritySet:
     devices: dict = field(default_factory=dict)         # namespace -> frozenset
     device_sources: dict = field(default_factory=dict)  # namespace -> {source: frozenset}
     stale: list = field(default_factory=list)
+    unapplied: list = field(default_factory=list)       # limited namespaces no ContextBridge upstream has
+
+
+def _limitable(conn, namespace: str) -> bool:
+    """Whether device limits do anything on this namespace: only a registered ContextBridge
+    upstream has devices (``contextbridge.is_contextbridge``; the core imports no adapter)."""
+    row = conn.execute("SELECT destination FROM upstreams WHERE namespace = ? AND state = 'active'",
+                       (namespace,)).fetchone()
+    return row is not None and json.loads(row["destination"]).get("transport") == "contextbridge"
+
+
+def _unapplied(conn, namespaces) -> list[str]:
+    return sorted(ns for ns in namespaces if not _limitable(conn, ns))
 
 
 def _normalized(kind: str, target: str, authority: tuple) -> tuple[str, str, tuple]:
@@ -561,6 +577,7 @@ def authority_set(conn, registry: Registry, principal_id: str) -> AuthoritySet:
             s.devices[namespace] = s.devices[namespace] & devices if namespace in s.devices else devices
             s.device_sources.setdefault(namespace, {})[c.source] = devices
     s.stale.sort(key=lambda e: (e["source"], e["kind"], e["target"]))
+    s.unapplied = _unapplied(conn, s.devices)
     return s
 
 
@@ -605,7 +622,8 @@ def compare(before: AuthoritySet, after: AuthoritySet) -> tuple[list[dict], list
 
 
 def conflicts(s: AuthoritySet) -> list[dict]:
-    """Allows an explicit deny overrides (deny wins), and device limits that disagree."""
+    """Allows an explicit deny overrides (deny wins), and device limits that disagree or that
+    limit nothing (a mistyped namespace would otherwise look like a limit in force)."""
     out = []
     for key in sorted(s.allows, key=repr):
         kind, target, _ = key
@@ -627,6 +645,8 @@ def conflicts(s: AuthoritySet) -> list[dict]:
                         "devices": sorted(s.devices[namespace]), "limited_by": sorted(by)})
         if not s.devices[namespace]:
             out.append({"conflict": "no_device_permitted", "namespace": namespace, "limited_by": sorted(by)})
+        if namespace in s.unapplied:
+            out.append({"conflict": "device_limit_not_applied", "namespace": namespace, "limited_by": sorted(by)})
     return out
 
 
@@ -772,6 +792,8 @@ class Profiles:
                     "duplicated_from": source, "created_by": row["created_by"], "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                     "definition": self._shown(conn, _version(conn, row["id"], row["current_version"])),
+                    "device_limits_not_applied": _unapplied(
+                        conn, _version(conn, row["id"], row["current_version"]).devices),
                     "versions": [{"version": v["version"], "digest": v["digest"], "created_by": v["created_by"],
                                   "created_at": v["created_at"]} for v in conn.execute(
                         "SELECT version, digest, created_by, created_at FROM mission_profile_versions"
@@ -884,7 +906,8 @@ class Profiles:
             revision = _bump(conn)
             self.audit.write(conn, "profile.created", policy_revision=revision, profile=name, version=1,
                              admin_id=by, count=len(definition.allows))
-        return {"name": name, "version": 1, "digest": digest}
+            unapplied = _unapplied(conn, definition.devices)
+        return {"name": name, "version": 1, "digest": digest, "device_limits_not_applied": unapplied}
 
     def _impact(self, conn, profile_id: str, change: Callable[[], None]) -> dict:
         """Apply ``change`` and report what it did to every principal assigned the profile.
@@ -929,7 +952,8 @@ class Profiles:
                     conn.execute("UPDATE mission_profiles SET current_version = ?, updated_at = ? WHERE id = ?",
                                  (version, now(), row["id"]))
                 impact = self._impact(conn, row["id"], change)
-                result = {"name": name, "version": version, "digest": digest, "principals": impact}
+                result = {"name": name, "version": version, "digest": digest, "principals": impact,
+                          "device_limits_not_applied": _unapplied(conn, definition.devices)}
                 if preview:
                     raise _Preview(result)
                 revision = _bump(conn)

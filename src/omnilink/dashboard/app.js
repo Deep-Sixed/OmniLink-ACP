@@ -2049,6 +2049,10 @@
              `${c.devices.join(', ') || 'none'} remain.`;
     }
     if (c.conflict === 'no_device_permitted') return `no device on ${c.namespace} is permitted (${c.limited_by.join(', ')}).`;
+    if (c.conflict === 'device_limit_not_applied') {
+      return `the device limit on ${c.namespace} (${c.limited_by.join(', ')}) limits nothing: no ContextBridge upstream ` +
+             'has that name.';
+    }
     return c.conflict;
   }
 
@@ -2275,7 +2279,8 @@
         stateCell(a.current ? 'held' : 'stale', a.current ? 'Current' : 'Stale: gives nothing'))), 'None.'),
       el('h3', {text: 'Denies'}), bullets('denies', d.deny.map(x => x.target), 'None.'),
       el('h3', {text: 'Device limits'}), bullets('devices', Object.entries(d.devices).map(([ns, ds]) =>
-        `${ns}: ${ds.join(', ') || 'no device'}`), 'None.'),
+        `${ns}: ${ds.join(', ') || 'no device'}` + (p.device_limits_not_applied.includes(ns)
+          ? ' (limits nothing: no ContextBridge upstream has that name)' : '')), 'None.'),
       el('h3', {text: 'ContextBridge templates'}), bullets('templates', Object.entries(d.contextbridge).map(([ns, t]) =>
         `${ns}: scopes ${t.scopes.join(' ') || '—'} · devices ${t.devices.join(', ') || '—'}`), 'None.'),
       el('h3', {text: 'Assignments'}),
