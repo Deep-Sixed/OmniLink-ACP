@@ -61,27 +61,38 @@ class Server:
         self.backend, self.directory = backend, directory
         self.ca = CA(directory, 'Vault Test CA')
         cert, key = self.ca.issue('server', names=[SERVER_NAME])
-        self.dev_port, self.tls_port = free_port(), free_port()
-        config = directory / 'listener.hcl'
+        # A port that free_port() found can be taken before the server binds it, so a server
+        # that says so is started again on other ports. Any other failure is final.
+        for attempt in range(5):
+            self.dev_port, self.tls_port = free_port(), free_port()
+            if self._start(cert, key):
+                return
+            self.stop()
+            log = (directory / 'server.log').read_text()
+            if 'address already in use' not in log:
+                break
+        pytest.fail(f'{backend} did not start: {log[-2000:]}')
+
+    def _start(self, cert, key):
+        """Start the server; whether it is up within 30 seconds."""
+        config = self.directory / 'listener.hcl'
         config.write_text(f'listener "tcp" {{\n  address = "127.0.0.1:{self.tls_port}"\n'
                           f'  tls_cert_file = "{cert}"\n  tls_key_file = "{key}"\n  tls_min_version = "tls12"\n}}\n')
-        self.log = (directory / 'server.log').open('w')
+        self.log = (self.directory / 'server.log').open('w')
         # A clean environment: nothing of this host's (proxies, VAULT_*, BAO_*) reaches the server.
         self.process = subprocess.Popen(
-            [_binary(backend), 'server', '-dev', '-dev-root-token-id=root',
+            [_binary(self.backend), 'server', '-dev', '-dev-root-token-id=root',
              f'-dev-listen-address=127.0.0.1:{self.dev_port}', f'-config={config}'],
-            env={'PATH': '/usr/bin:/bin', 'HOME': str(directory)}, stdout=self.log, stderr=subprocess.STDOUT)
+            env={'PATH': '/usr/bin:/bin', 'HOME': str(self.directory)}, stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 30
-        while True:
+        while time.monotonic() < deadline and self.process.poll() is None:
             try:
                 if self.api('GET', 'sys/health', token=None).get('initialized'):
-                    break
+                    return True
             except (OSError, ValueError):
                 pass
-            if time.monotonic() > deadline or self.process.poll() is not None:
-                self.stop()
-                pytest.fail(f'{backend} did not start: {(directory / "server.log").read_text()[-2000:]}')
             time.sleep(0.2)
+        return False
 
     def api(self, method, path, body=None, token='root'):
         request = urllib.request.Request(f'http://127.0.0.1:{self.dev_port}/v1/{path}', method=method,
@@ -140,6 +151,24 @@ class Server:
                 self.process.kill()
                 self.process.wait()
         self.log.close()
+
+
+@pytest.mark.parametrize('taken', ['dev', 'tls'])
+@pytest.mark.parametrize('name', sorted(BINARIES))
+def test_a_port_taken_before_the_server_binds_it_is_replaced(name, taken, tmp_path, monkeypatch):
+    with socket.socket() as other:
+        other.bind(('127.0.0.1', 0))
+        other.listen()
+        port = other.getsockname()[1]
+        ports = [port, free_port()] if taken == 'dev' else [free_port(), port]
+        original = free_port
+        monkeypatch.setitem(globals(), 'free_port', lambda: ports.pop(0) if ports else original())
+        instance = Server(name, tmp_path)
+        try:
+            assert port not in (instance.dev_port, instance.tls_port)
+            assert instance.api('GET', 'sys/health', token=None)['initialized']
+        finally:
+            instance.stop()
 
 
 @pytest.fixture(scope='module', params=sorted(BINARIES))
