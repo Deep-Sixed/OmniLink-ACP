@@ -1936,6 +1936,12 @@
     const wanted = new Set(current && current.scopes.length ? current.scopes : ['computer:read']);
     // Every scope the delegation holds is offered, listed above or not, so a re-link never drops one silently.
     const offered = [...new Set([...SCOPES, ...wanted])];
+    // An unreadable token file leaves the scopes unknown: say so, as what is ticked is then only the default.
+    const unknown = current && !current.scopes.length ? el('p', {class: 'callout', id: 'link-scopes-unknown',
+      text: 'OmniLink cannot tell which scopes the current delegation holds, for example because its token file is ' +
+            'missing or damaged. Only the default, computer:read, is ticked: tick every scope this principal still ' +
+            'needs, as the approval replaces the current delegation. An administrative scope not listed here is ' +
+            'requested with omnilink-admin delegate --scope.'}) : null;
     const result = el('div', {id: 'link-result'});
     const form = el('form', {class: 'inline', id: 'link-form', autocomplete: 'off', onsubmit: async (event) => {
       event.preventDefault();
@@ -1951,7 +1957,7 @@
       lede('OmniLink lets this principal name only these devices. The upstream\'s owner then approves in the ' +
            'upstream\'s consent page, choosing what the upstream allows; the approval replaces the current ' +
            'delegation, if any. Nothing is granted until then.'),
-      form, result);
+      unknown, form, result);
     box.id = 'link-card';
     main().append(box);
   }

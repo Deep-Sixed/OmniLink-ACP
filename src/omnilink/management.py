@@ -225,6 +225,8 @@ AUDIT_EXPORT: dict[str, Callable[[Any], bool]] = {
     "method": _enum(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")),
     "action": lambda v: v in ACTIONS,
     "config_mode": _enum(("file", "registry")),
+    # A refused client token's reason class; never the token or its hash.
+    "auth_failure": _enum(("malformed", "unknown", "disabled", "expired", "inactive")),
     # OAuth (4a): client IDs are the authorization server's own, grant IDs its own
     # random hex; both must name a record the registry holds. Scopes are an
     # enumeration.
@@ -303,6 +305,7 @@ _FIXED_MESSAGES = frozenset({
     "each server must be an object", "server namespace must match [a-z][a-z0-9-]{0,23}",
     "http server needs a url", "stdio env must be an object",
     "stdio args must be a list of strings", "stdio pass_env must be a list of variable names",
+    "error_text must be true or false",
     "Unsupported transport", "upstream URL is malformed", "upstream URL must use http or https",
     "upstream URL must not contain credentials", "upstream URL has no host", "upstream host does not resolve",
     "plain http is only allowed to loopback; use https", "credential must be an object",
@@ -384,9 +387,11 @@ def _int(value: Any) -> bool:
 
 
 # ``tls`` (5c-2): the upstream's TLS policy (CA file, client certificate, minimum version).
-UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allow_private", "tls"},
+# ``error_text``: whether an MCP upstream's own tool error text may reach callers.
+UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allow_private", "tls", "error_text"},
                    # sandbox (5c-3a): the stdio upstream's sandbox allowances, or false.
-                   "stdio": {"namespace", "transport", "command", "args", "env", "pass_env", "cwd", "sandbox"},
+                   "stdio": {"namespace", "transport", "command", "args", "env", "pass_env", "cwd", "sandbox",
+                             "error_text"},
                    # An A2A agent (4b): its JSON-RPC endpoint and, optionally, its card's URL.
                    "a2a": {"namespace", "transport", "url", "card_url", "credential", "allow_private", "tls"},
                    # A REST API (4c): calls go only to base_url; the document is read from
@@ -398,7 +403,7 @@ UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allo
                             "allow_private", "tls"},
                    # ContextBridge's Computer Engine (4e): an MCP upstream reached only by delegation.
                    "contextbridge": {"namespace", "transport", "url", "resource", "catalogue", "allow_private",
-                                     "tls"}}
+                                     "tls", "error_text"}}
 _UPSTREAM_STRINGS = ("namespace", "url", "command", "cwd", "card_url", "base_url", "openapi_url", "openapi_file",
                      "descriptor_set", "resource", "catalogue")
 
@@ -1432,6 +1437,9 @@ class Management:
                 "unsandboxed": destination.get("transport") == "stdio" and destination.get("sandbox") is False,
                 # Whether the upstream has its own TLS policy (5c-2); its paths are not shown.
                 "custom_tls": bool(flags.get("tls")),
+                # The operator's error_text setting, or null: never the default that applies
+                # then, which is derived from the destination.
+                "error_text": flags.get("error_text"),
                 "enabled": bool(r["enabled"]), "state": r["state"], "revision": r["revision"],
                 "current_snapshot_id": r["current_snapshot_id"],
                 "stale": r["namespace"] in self.runtime.state.stale,
@@ -2173,15 +2181,20 @@ def bind(port: int, host: str = LOOPBACK) -> socket.socket:
 
 
 async def serve(runtime: Any, port: int | None = None, sock: socket.socket | None = None,
-                oauth: AdminOAuth | None = None, tls: Any = None, endpoints: Endpoints | None = None) -> None:
+                oauth: AdminOAuth | None = None, tls: Any = None, endpoints: Endpoints | None = None,
+                guard: Any = None) -> None:
     """Serve the management API on loopback until cancelled; with ``tls`` (the
     listeners' TLS 1.3 context, 5c-2), over TLS only. ``endpoints`` says where the
-    gateway's listeners are (7a)."""
+    gateway's listeners are (7a). ``guard`` is the process's connection admission
+    (``listeners.ConnectionGuard``), shared with the other listeners; a guard of its
+    own when not given."""
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
+    guard = guard if guard is not None else ConnectionGuard.for_process()
     sock = sock if sock is not None else bind(port)
     config = uvicorn.Config(Management(runtime, oauth, endpoints).app(), host=LOOPBACK, log_level="warning",
-                            lifespan="off", access_log=False, **uvicorn_tls(tls))
+                            lifespan="off", access_log=False, **guard.options(uvicorn_tls(tls)))
     try:
-        await uvicorn.Server(config).serve(sockets=[sock])
+        await serve_listener(config, guard, [sock])
     finally:
         sock.close()

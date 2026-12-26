@@ -33,6 +33,8 @@ ALLOWED_DETAIL_KEYS = frozenset({
     "source",
     # OmniLink Vault (5b): why a management session ended or a sign-in was refused.
     "vault_reason",
+    # A refused client token's reason class on the data plane; never the token.
+    "auth_failure",
     # 5b.2: the secret a dashboard change concerned: its mount, path and version.
     "vault_mount", "vault_path", "vault_version",
     # 5c.2: which interface a principal used (api, cli, jarvis-secret), so the

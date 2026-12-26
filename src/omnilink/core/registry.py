@@ -222,6 +222,22 @@ class Registry:
         expires = self.get_principal(row["id"])["expires_at"]
         return row["id"], datetime.fromisoformat(expires) if expires else None
 
+    def token_refusal(self, token_sha256: str) -> tuple[str | None, str]:
+        """Why a presented token hash is refused, for the audit: (the principal
+        holding it, or None) and ``unknown``, ``disabled``, ``expired`` or ``inactive``.
+        Called only after ``principal_for_token`` refused it."""
+        if not isinstance(token_sha256, str) or not SHA256_HEX.fullmatch(token_sha256):
+            return None, "unknown"
+        row = self.store.query_one("SELECT id, token_sha256, enabled, expires_at FROM principals "
+                                   "WHERE token_sha256 = ?", (token_sha256,))
+        if row is None or not hmac.compare_digest(row["token_sha256"], token_sha256):
+            return None, "unknown"
+        if not row["enabled"]:
+            return row["id"], "disabled"
+        if row["expires_at"] and datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc):
+            return row["id"], "expired"
+        return row["id"], "inactive"
+
     def groups_of(self, principal_id: str) -> list[str]:
         return [r["group_id"] for r in self.store.query(
             "SELECT group_id FROM group_members WHERE principal_id = ? ORDER BY group_id", (principal_id,))]

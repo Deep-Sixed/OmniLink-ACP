@@ -110,6 +110,7 @@ class Intervals:
     purge: float = 3600.0         # how often finished tasks past their retention are purged
 
 
+STOP_CALLS = 10.0       # how long stopping waits for cancelled calls to record their outcomes
 CLEANUP_STAGES = 4      # notice, session close, process wait, pipe close
 
 
@@ -125,6 +126,7 @@ class Runtime:
         self.discovery_timeout = discovery_timeout
         self.plugins_path = Path(plugins) if plugins is not None else None   # the operator's plugins file (5a-2)
         self.plugins = None
+        self.dispatcher: Dispatcher | None = None
         self.a2a_facade = a2a_facade           # the optional MCP-to-A2A facade tools (4b-2)
         self.config_path = Path(config_path) if config_path is not None else None
         self.mode: str | None = None
@@ -239,12 +241,19 @@ class Runtime:
         self._tasks = [asyncio.create_task(self._watch_configuration(), name="omnilink-config"),
                        asyncio.create_task(self._watch_revocations(), name="omnilink-revocations")]
 
+    async def stop_calls(self) -> None:
+        """Send nothing more; cancel the calls in flight and record their outcomes."""
+        if self.dispatcher is not None:
+            await self.dispatcher.stop(STOP_CALLS)
+
     async def stop(self) -> None:
-        """Watchers are cancelled; jobs (changes, migrations) are never cancelled but
+        """Calls in flight are cancelled and their outcomes recorded (bounded by
+        ``STOP_CALLS``); watchers are cancelled; jobs (changes, migrations) are never cancelled but
         drained, so no worker thread commits after the store is closed and no lock
         is released before its holder's commit; then requested sweeps (started by
         those jobs too) are cancelled; then the store closes."""
         self._stopping = True
+        await self.stop_calls()
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -431,7 +440,7 @@ class Runtime:
         """One revocation sweep; never two at once."""
         async with self._sweep_lock:
             self.sweeps += 1
-            revision = self.registry.policy_revision()
+            revision = await asyncio.to_thread(self.registry.policy_revision)     # off the loop, as below
             try:
                 affected = await self.ledger.enforce_revocations()
             except asyncio.CancelledError:
@@ -474,7 +483,9 @@ class Runtime:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self.ledger.purge)
             with contextlib.suppress(Exception):
-                if self.registry.policy_revision() != self._revision or \
-                        loop.time() - last_sweep >= self.intervals.sweep:
+                # Read off the event loop: the store's lock is held for a whole
+                # transaction, and a change's transaction must never stall the loop.
+                revision = await asyncio.to_thread(self.registry.policy_revision)
+                if revision != self._revision or loop.time() - last_sweep >= self.intervals.sweep:
                     last_sweep = loop.time()
                     await self.sweep()
