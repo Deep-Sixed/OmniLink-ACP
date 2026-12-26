@@ -572,14 +572,14 @@ async def serve(runtime: Any, sock, tls: Any = None, guard: Any = None) -> None:
     process's connection admission (``listeners.ConnectionGuard``)."""
     import uvicorn
 
-    from .listeners import ConnectionGuard
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
     guard = guard if guard is not None else ConnectionGuard.for_process()
     secrets = shared(runtime)
     config = uvicorn.Config(app(runtime, secrets), log_level="warning", lifespan="off", access_log=False,
                             **guard.options(uvicorn_tls(tls)))
     try:
-        await uvicorn.Server(config).serve(sockets=[sock])
+        await serve_listener(config, guard, [sock])
     finally:
         await secrets.aclose()
 

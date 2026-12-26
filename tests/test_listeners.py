@@ -264,10 +264,10 @@ def test_the_cli_survives_a_half_sent_flood_on_every_listener(tmp_path):
 
 
 class _Server:
-    """Stands in for uvicorn.Server: records the config it was given."""
+    """Stands in for the listeners' uvicorn server: records the config it was given."""
     seen = []
 
-    def __init__(self, config):
+    def __init__(self, config, stopping):
         self.config = config
         _Server.seen.append(config)
 
@@ -279,9 +279,9 @@ class _Server:
 async def test_every_listener_serves_under_the_guard(listener, monkeypatch):
     """The management API, the OAuth listener and the secrets API run uvicorn with the
     guard's protocol (the data listener is covered end to end above)."""
-    from omnilink import management, oauth, secrets_api
+    from omnilink import listeners, management, oauth, secrets_api
     _Server.seen.clear()
-    monkeypatch.setattr(uvicorn, 'Server', _Server)
+    monkeypatch.setattr(listeners, '_Server', _Server)
     guard = ConnectionGuard(64, 16)
     sock = socket.socket()
     if listener == 'management':

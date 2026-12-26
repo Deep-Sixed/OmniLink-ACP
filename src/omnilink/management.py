@@ -2178,13 +2178,13 @@ async def serve(runtime: Any, port: int | None = None, sock: socket.socket | Non
     gateway's listeners are (7a). ``guard`` is the process's connection admission
     (``listeners.ConnectionGuard``), shared with the other listeners; a guard of its
     own when not given."""
-    from .listeners import ConnectionGuard
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
     guard = guard if guard is not None else ConnectionGuard.for_process()
     sock = sock if sock is not None else bind(port)
     config = uvicorn.Config(Management(runtime, oauth, endpoints).app(), host=LOOPBACK, log_level="warning",
                             lifespan="off", access_log=False, **guard.options(uvicorn_tls(tls)))
     try:
-        await uvicorn.Server(config).serve(sockets=[sock])
+        await serve_listener(config, guard, [sock])
     finally:
         sock.close()
