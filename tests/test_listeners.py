@@ -108,6 +108,28 @@ async def test_half_sent_requests_do_not_crowd_out_prompt_ones():
             w.close()
 
 
+async def test_a_burst_accepted_at_once_does_not_crowd_out_a_prompt_one():
+    guard = ConnectionGuard(max_connections=64, max_pending=8, header_timeout=30)
+    async with listening(guard) as port:
+        # Without a turn of the event loop in between, so it accepts all of them together.
+        held = [socket.create_connection(('127.0.0.1', port), timeout=5) for _ in range(200)]
+        for s in held:
+            s.sendall(HALF)
+        prompt = socket.create_connection(('127.0.0.1', port), timeout=5)
+        prompt.sendall(FULL)
+        prompt.setblocking(False)
+        answer = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(prompt, 100), 5)
+        assert answer.startswith(b'HTTP/1.1 200')
+        assert guard.refused == 0 and guard.evicted >= 192
+        for s in (*held, prompt):
+            s.close()
+        for _ in range(100):
+            if not guard.open:
+                break
+            await asyncio.sleep(.02)
+        assert guard.open == 0 and not guard.pending            # each place given back once
+
+
 async def test_headers_must_complete_before_the_deadline():
     guard = ConnectionGuard(max_connections=64, max_pending=8, header_timeout=1.0)
     async with listening(guard) as port:
