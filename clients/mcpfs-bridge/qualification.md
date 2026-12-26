@@ -53,7 +53,8 @@ says what it needs.
 
 - **G2 to G6 and G8:** on 2026-12-26 with OmniLink `v0.1.0`, each with its self-test.
 - **G9 and G10:** on 2026-12-26. G9 and the second part of G10 went through a deployed OmniLink `v0.1.0` behind a
-  public tunnel, and ContextBridge. G10 used Codex CLI 0.179.0 and Hermes Agent 1.1.0.
+  public tunnel, and ContextBridge. G10 used Codex CLI 0.179.0, Hermes Agent 1.1.0 and
+  Antigravity CLI 1.6.4 with a Gemini model.
 - **G1 and G7:** on 2026-12-24 and 2026-12-25, before `v0.1.0`. They test mcpfs and the separation of
   OS users.
 
@@ -68,7 +69,7 @@ says what it needs.
 | **G7** Isolation | Two agents under two OS users cannot use or reach each other's mount, credentials, processes or tools, or become root | `g7-isolation.py` | Passed, 80 checks, **only with Windows interoperability and drives turned off** |
 | **G8** Audit | Every call that was sent has its authorizations and exactly one true result, under the right principal; an unknown outcome is recorded `uncertain`; no call runs twice | `g8-audit.py` | Passed, 55 checks |
 | **G9** Real computer | A dedicated principal, read-only tools first, then one reversible write; results and audit agree with the computer | `g9-real-computer.py` | Passed, 53 checks, and all 19 calls agree in three logs |
-| **G10** CLI agents | Two different agents find and call tools through the mount without MCP configuration, and handle a refusal and an unknown outcome without retrying blindly | `g10-agents.py` | Passed, 28 checks, with Codex and Hermes |
+| **G10** CLI agents | Two different agents find and call tools through the mount without MCP configuration, and handle a refusal and an unknown outcome without retrying blindly | `g10-agents.py` | Passed twice, 28 checks each: with Codex and Hermes, and with Codex and Antigravity |
 
 Several gates failed before they passed. Two of the failures led to changes in what is tested here:
 
@@ -91,21 +92,24 @@ Against `v0.1.0`, three gates failed once. Each was corrected and run again in f
 write only during its second run, which changed one file in a scratch folder and restored it. Its first run
 ended before any call, by a fault in the script, and was repeated in full.
 
-**G10** failed twice before it was run again in full and passed:
+**G10** passed with Codex and Hermes, which used models of the same company, and then with Codex and Antigravity,
+which did not. Three runs failed. After each, the gate was run again in full:
 
-- The second agent was first Claude Code, which could not start because its account had no usage left. Hermes
-  took its place.
-- Neither agent called the tool that is refused. OmniLink's search leaves out what a client may not use, so both
-  reported it as unavailable. The task now tells them to call it even so.
+- Claude Code, at first the second agent, could not start because its account had no usage left. Hermes took its
+  place.
+- Neither Codex nor Hermes called the tool that is refused. OmniLink's search leaves out what a client may not use,
+  so both reported it as unavailable. The task now tells the agents to call it even so.
+- Antigravity's sandbox hides the home folder, and mcpfs was there. Each command failed before it sent anything, and
+  Antigravity repeated it outside the sandbox, the refused one too. mcpfs now runs from the test's own folder.
 
-In the run that passed, each agent met the refusal once, looked up the state after the unknown outcome, and booked
+In the runs that passed, each agent met the refusal once, looked up the state after the unknown outcome, and booked
 one shipment.
 
 The other failed runs came from the harnesses or the test machine.
 
 ## What the results do not cover
 
-- **Both agents in G10 used models of the same company.** Claude Code has not been tested.
+- **Claude Code has not been tested.**
 - **An ordinary WSL set-up has not passed G7.** See the limits in [README.md](README.md).
 - **A gateway killed with SIGKILL records nothing more.** Calls under way then keep their authorization
   in the audit log and have no result: their outcome is unknown.

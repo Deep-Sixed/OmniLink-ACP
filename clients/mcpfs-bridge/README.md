@@ -100,6 +100,8 @@ MCPFS_TOOL_TIMEOUT=360 mcpfs-fusefs mount stdio:// /mnt/omnilink -- python /path
   Linux, which is the default: `wsl.exe -u root` asks for no password, and Windows drives
   are open to all accounts. Turn off `interop` and `automount` in `/etc/wsl.conf` of a distribution
   that agents use.
+- An agent whose sandbox hides the home folder, such as Antigravity CLI, needs `mcpfs-fusefs` outside it. The tools
+  on the mount run that program, and otherwise fail with "No such file or directory" before anything is sent.
 - Only messages answering a request are relayed: there is no listening stream, so
   notifications such as `tools/list_changed` do not reach the client.
 - Tested on Linux with mcpfs over FUSE at the commit above. On WSL 2, tested
