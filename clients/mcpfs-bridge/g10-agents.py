@@ -121,7 +121,7 @@ def command(agent, mount, prompt):
 def understand(agent, out):
     """From the agent's own event stream: its shell commands, its last words, and any sign of MCP."""
     commands, last, mcp = [], "", []
-    for line in out.splitlines():
+    for line in out.split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
