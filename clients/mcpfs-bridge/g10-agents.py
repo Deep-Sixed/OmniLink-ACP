@@ -262,12 +262,17 @@ class Mounts:
     """The mounts and agents of one run, with g2's clean environment and cleaning up."""
     def __init__(self, work):
         self.run, self.work, self.daemons = g2.Run(work), work, {}
+        # The tools on a mount run the program that mounted it. Antigravity's sandbox hides the home folder, so a
+        # program there fails before it sends anything, and the agent has to repeat every command outside.
+        self.program = work / "mcpfs-fusefs"
+        shutil.copyfile(MCPFS, self.program)
+        self.program.chmod(0o500)
 
     def mount(self, name, limit, *source):
         (self.work / name).mkdir()
         plain = self.run.env
         self.run.env = {**plain, "MCPFS_TOOL_TIMEOUT": str(limit)}
-        self.daemons[name] = self.run.spawn(f"{name}-mount", MCPFS, "mount", "stdio://", self.work / name, "--",
+        self.daemons[name] = self.run.spawn(f"{name}-mount", self.program, "mount", "stdio://", self.work / name, "--",
                                             sys.executable, g2.BRIDGE, "serve", *source)
         self.run.env = plain
         check(f"0: {name}'s mount is up", g2.wait(lambda: os.path.ismount(self.work / name), 30),
