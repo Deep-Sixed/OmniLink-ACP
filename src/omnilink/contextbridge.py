@@ -271,7 +271,9 @@ class TokenFiles:
     """One ``0600`` JSON file per delegation in a ``0700`` directory beside the database."""
 
     def __init__(self, database: str | os.PathLike):
-        self.directory = Path(str(database) + ".delegations")
+        # Absolute (links kept as named), and files are found by delegation ID here, never by a row's stored
+        # path: a database restored elsewhere uses its own (restored) token files.
+        self.directory = Path(os.path.abspath(os.fspath(database)) + ".delegations")
 
     def _ready(self) -> Path:
         self.directory.mkdir(mode=0o700, exist_ok=True)
@@ -539,7 +541,7 @@ class Delegations:
         return None if row is None else _row(row)
 
     def _tokens(self, delegation: Delegation) -> dict:
-        tokens = self.files.read(Path(delegation.token_file))
+        tokens = self.files.read(self.files.path_for(delegation.id))
         if not isinstance(tokens.get("refresh_token"), str):
             raise DelegationError("the delegation's token file is damaged")
         return tokens
@@ -589,7 +591,7 @@ class Delegations:
             self.files.remove(path)
             raise
         if replaced is not None:
-            self.files.remove(replaced.token_file)
+            self.files.remove(self.files.path_for(replaced.id))
         return delegation_id, replaced
 
     async def record(self, principal_id: str, upstream, devices: list[str], client_id: str, tokens: dict,
@@ -641,7 +643,7 @@ class Delegations:
             self.audit.write(conn, "delegation.revoked", principal_id=row["principal_id"],
                              upstream_id=row["upstream_id"], delegation=delegation_id, reason=reason[:100],
                              admin_id=by)
-        self.files.remove(row["token_file"])
+        self.files.remove(self.files.path_for(delegation_id))
         return True
 
     async def revoke_everywhere(self, delegation_id: str, reason: str, upstream, *, authorize=None,
@@ -749,7 +751,7 @@ class Delegations:
             except Exception:
                 _log.error("Could not audit the upstream revocation of a delegation")
             raise RevokedMeanwhile("the delegation was revoked while it was being refreshed")
-        await asyncio.to_thread(self.files.write, Path(delegation.token_file), fresh)
+        await asyncio.to_thread(self.files.write, self.files.path_for(delegation.id), fresh)
         self._note(delegation.id, "ok")
         return fresh["access_token"]
 

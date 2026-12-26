@@ -99,8 +99,9 @@ def _token_facts(runtime, row) -> dict | None:
     """The access token's expiry and when the pair was last written (created or
     refreshed); None if the token file cannot be read as it must be."""
     try:
-        tokens = runtime.delegations.files.read(Path(row["token_file"]))
-        written = os.stat(row["token_file"]).st_mtime
+        path = runtime.delegations.files.path_for(row["id"])
+        tokens = runtime.delegations.files.read(path)
+        written = os.stat(path).st_mtime
     except (DelegationError, OSError):
         return None
     if not isinstance(tokens.get("refresh_token"), str):
