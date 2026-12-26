@@ -45,6 +45,12 @@ vault and cross-SDK tests on GitHub-hosted Ubuntu machines. It includes the
 system dependencies and test commands for each group. The OpenBao helpers
 under `deploy/` support integration tests and use example addresses.
 
+## Experimental clients
+
+[`clients/mcpfs-bridge`](clients/mcpfs-bridge/README.md) is a prototype that lets
+stdio-only MCP clients, such as mcpfs, use OmniLink. It is not part of the gateway, and
+installing `omnilink-acp` does not install it.
+
 See the [collaboration contracts](docs/agent-collaboration-contracts.md)
 for the versioned JSON schemas. This project is alpha software.
 
