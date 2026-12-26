@@ -105,5 +105,5 @@ MCPFS_TOOL_TIMEOUT=360 mcpfs-fusefs mount stdio:// /mnt/omnilink -- python /path
 - Tested on Linux with mcpfs over FUSE at the commit above. On WSL 2, tested
   with a local gateway, and with a real computer through a gateway behind a public tunnel.
   Not tested: virtio-fs.
-- [qualification.md](qualification.md) has the threat model, the gates still to pass and
-  the results so far.
+- [qualification.md](qualification.md) has the threat model, the gates, their results
+  and what those do not cover.
