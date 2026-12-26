@@ -76,11 +76,34 @@ def test_servers_are_stored_as_destination_credential_reference_and_flags():
     ({'namespace': 'x', 'transport': 'http', 'url': 'https://x.example', 'credential': {'value': 's3cret'}}, 'unknown'),
     ({'namespace': 'x', 'transport': 'stdio', 'sandbox': False, 'command': 'python'}, 'absolute path'),
     ({'namespace': 1, 'transport': 'stdio'}, 'namespace'),
+    # Unknown fields are refused, never dropped. A misspelled credential
+    # would otherwise leave the upstream called with no credential at all.
+    ({'namespace': 'x', 'transport': 'http', 'url': 'https://x.example', 'credentail': {'env': 'X'}},
+     r"unknown http server fields \['credentail'\]"),
+    ({'namespace': 'x', 'transport': 'http', 'url': 'https://x.example', 'credential_mode': 'principal',
+      'principal_credential': 'static', 'catalogue': '/etc/qg.json'}, 'principal_credential'),
+    ({'namespace': 'x', 'transport': 'stdio', 'sandbox': False, 'command': '/bin/true', 'url': 'https://x'},
+     r"unknown stdio server fields \['url'\]"),
+    # The more specific messages still come first.
+    ({'namespace': 'x', 'transport': 'stdio', 'command': '/bin/true', 'tls': {}}, 'tls applies to http'),
+    ({'namespace': 'x', 'transport': 'stdio', 'command': '/bin/true', 'catalogue': '/x'}, 'http servers only'),
     ({'namespace': 'x', 'transport': 'http', 'url': 'https://x.example', 'error_text': 'yes'}, 'error_text'),
 ])
 def test_invalid_servers_are_refused(server, message):
     with pytest.raises((ServerConfigError, UpstreamError), match=message):
         parse_server(server)
+
+
+def test_every_documented_server_field_is_accepted():
+    from omnilink.mcp_backend import SERVER_FIELDS
+    http = {'namespace': 'x', 'transport': 'http', 'url': 'https://x.example', 'credential_mode': 'principal',
+            'catalogue': '/etc/x.json', 'allow_private': [], 'tls': {}, 'error_text': False}
+    assert set(http) | {'credential'} == SERVER_FIELDS['http']
+    parse_server(http)
+    stdio = {'namespace': 'x', 'transport': 'stdio', 'command': '/bin/true', 'args': [], 'env': {}, 'pass_env': [],
+             'cwd': '/', 'sandbox': False, 'error_text': True}
+    assert set(stdio) == SERVER_FIELDS['stdio']
+    parse_server(stdio)
 
 
 @pytest.mark.parametrize('mutate, message', [
@@ -91,6 +114,8 @@ def test_invalid_servers_are_refused(server, message):
     (lambda c: c['servers'][0].update(namespace='Bad NS'), 'namespace'),
     (lambda c: c['servers'][0].update(args='--flag'), 'args'),
     (lambda c: c['servers'][0].update(pass_env=('HOME',)), 'pass_env'),
+    (lambda c: c['servers'][0].update(enviroment={'A': 'b'}), 'enviroment'),
+    (lambda c: c.update(client=[]), r"unknown top-level fields \['client'\]"),
 ])
 def test_an_invalid_file_is_refused_before_anything_is_written(tmp_path, mutate, message):
     store = Store(tmp_path / 'x.db')
