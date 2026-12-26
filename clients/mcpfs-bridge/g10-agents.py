@@ -220,7 +220,7 @@ def judge_audit(note, asked, rows):
 
 
 def lines(path):
-    return [json.loads(line) for line in Path(path).read_text(errors="replace").splitlines() if line.strip()]
+    return [json.loads(line) for line in Path(path).read_text().split("\n") if line.strip()]
 
 
 class Mounts:

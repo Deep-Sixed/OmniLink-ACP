@@ -218,7 +218,7 @@ def problems(record, principal, rows, bridge, computer, client):
 
 
 def lines(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in Path(path).read_text().split("\n") if line.strip()]
 
 
 def judge(args):
