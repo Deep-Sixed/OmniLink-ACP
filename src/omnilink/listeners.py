@@ -169,7 +169,7 @@ class GuardedH11Protocol(H11Protocol):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._admitted = False
+        self._admitted = self._counted = False
         self._deadline: asyncio.TimerHandle | None = None
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
@@ -177,7 +177,7 @@ class GuardedH11Protocol(H11Protocol):
             self.transport = transport
             transport.abort()
             return
-        self._admitted = True
+        self._admitted = self._counted = True
         super().connection_made(transport)
         self._track()
 
@@ -196,12 +196,18 @@ class GuardedH11Protocol(H11Protocol):
             return
         self._admitted = False
         self._stop_waiting()
-        self.guard.closed(self)
+        self._release()
         super().connection_lost(exc)
 
     def shutdown(self) -> None:
         if self._admitted:
             super().shutdown()
+
+    def _release(self) -> None:
+        """Give this connection's place in the budget back, once."""
+        if self._counted:
+            self._counted = False
+            self.guard.closed(self)
 
     # -- waiting for headers ------------------------------------------------------------------------------
 
@@ -236,6 +242,9 @@ class GuardedH11Protocol(H11Protocol):
         self.guard.done_waiting(self)
         if not self.transport.is_closing():
             self.transport.abort()
+        # Not when the event loop gets to closing it: a burst accepted in one turn would find
+        # the budget taken by connections that are gone, and a complete request refused.
+        self._release()
 
 
 # -- the event loop's own accept errors ---------------------------------------------------------------------
