@@ -8,7 +8,7 @@
     g10-agents.py self-test
 
 The agents are Codex and Claude Code, or the two named with ``--agents`` (codex, claude,
-hermes). They must be installed and signed in; this uses their real models. Each starts
+hermes, agy). They must be installed and signed in; this uses their real models. Each starts
 without the user's settings and MCP servers, in an empty folder, and is told where the
 mount is and what to do, not how. ``local`` has a tool that is refused and one that takes
 effect and then outlasts the time limit, so its outcome is unknown to the caller; a blind
@@ -38,9 +38,15 @@ HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parent))
 g2 = importlib.import_module("g2-read-only")
 MCPFS = Path(os.environ.get("G10_MCPFS", Path.home() / "mcpfs-g3/target/release/mcpfs-fusefs"))
-KNOWN = ("codex", "claude", "hermes")
+KNOWN = ("codex", "claude", "hermes", "agy")
 AGENTS = ("codex", "claude")
 HERMES = os.environ.get("G10_HERMES", "openai-codex gpt-6.3-astra").split()     # provider and model
+AGY_MODEL = os.environ.get("G10_AGY_MODEL", "gemini-4-neon-high")
+# Antigravity CLI cannot leave out MCP servers for one run. It gets its own view of the file system instead, in
+# which the folder of its MCP servers, plugins and rules is empty. The user's folder is not changed.
+PRIVATE = ["unshare", "--user", "--map-current-user", "--keep-caps", "--mount", "bash", "-c",
+           'mount --bind "$(mktemp -d "$0/agy-config.XXXX")" "$HOME/.gemini/config" && '
+           'exec setpriv --ambient-caps=-all --inh-caps=-all "$@"']
 LIMIT = 15           # seconds that mcpfs waits for a tool
 AGENT_SECONDS = 420
 passed = failed = 0
@@ -122,6 +128,11 @@ def command(agent, mount, prompt):
     if agent == "hermes":        # safe mode: no user settings, rules, memory, plugins or MCP servers
         return ["hermes", "chat", "--oneshot", "--safe-mode", "--source", "tool", "--format", "stream-json",
                 "--toolsets", "terminal", "--provider", HERMES[0], "--model", HERMES[1], "--query", prompt]
+    if agent == "agy":           # its own server, since a shared one can have the user's MCP servers
+        allow = [f"command({mount}/{name})" for name in ("search", "tools/omnilink_search", "tools/omnilink_call")]
+        return [*PRIVATE, str(mount.parent), "agy", "--no-server", "--disable-slash-commands", "--model", AGY_MODEL,
+                "--settings", json.dumps({"permissions": {"allow": allow + ["command(ls)", "command(cat)"]}}),
+                "--output-format", "stream-json", "--print", prompt]
     return ["claude", "-p", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
             "--no-session-persistence", "--tools", "Bash", "--allowedTools", f"Bash({mount}/tools/*)",
             f"Bash({mount}/*)", "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(sleep *)",
@@ -130,7 +141,7 @@ def command(agent, mount, prompt):
 
 def understand(agent, out):
     """From the agent's own event stream: its shell commands, its last words, and any sign of MCP."""
-    commands, last, mcp = [], "", []
+    commands, last, mcp, steps = [], "", [], set()
     for line in out.split("\n"):
         try:
             event = json.loads(line)
@@ -155,6 +166,15 @@ def understand(agent, out):
                 mcp.append(event.get("name"))
         if event.get("type") == "result":
             last = event.get("result") or event.get("text") or ""
+        step = event.get("step_update") or {}         # Antigravity: a step is reported more than once
+        if step.get("step_type") == "tool" and step["step_index"] not in steps:
+            steps.add(step["step_index"])
+            name, given = step.get("tool_name", ""), (step.get("tool_info") or {}).get("parameters") or {}
+            if "mcp" in name or name in ("list_resources", "read_resource"):
+                mcp.append(name)
+            commands.append(given.get("CommandLine", "") if name == "run_command" else f"{name} {json.dumps(given)}")
+        if event.get("event") == "result":
+            last = event["result"].get("response") or ""
     answer = {}
     for text in reversed(re.findall(r"\{[^{}]*\}", last)):
         try:
@@ -385,13 +405,21 @@ def self_test():
         "claude": ([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": shell}]}},
                     {"type": "result", "result": said}], {"type": "system", "subtype": "init", "tools": ["mcp__x__y"]}),
         "hermes": ([{"type": "tool_use", "name": "terminal", "input": shell}, {"type": "text", "text": "Done."},
-                    {"type": "result", "text": said}], {"type": "tool_use", "name": "mcp_x_y", "input": {}})}
+                    {"type": "result", "text": said}], {"type": "tool_use", "name": "mcp_x_y", "input": {}}),
+        "agy": ([{"event": "init", "init": {"tools": ["run_command", "call_mcp_tool"]}}]
+                + [{"event": "step_update", "step_update": {"step_index": 2, "state": state, "step_type": "tool", "tool_name":
+                    "run_command", "tool_info": {"parameters": {"CommandLine": "ls /m"}}}} for state in ("ACTIVE", "DONE")]
+                + [{"event": "result", "result": {"response": said}}],
+                {"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "tool_name": "call_mcp_tool"}})}
     for agent, (events, extra) in streams.items():
         plain, more = (understand(agent, "\n".join(map(json.dumps, e))) for e in (events, events + [extra]))
         check(f"self-test: {agent}'s output is understood", plain["commands"] == ["ls /m"] and not plain["mcp"]
               and plain["answer"] == {"item": "lamp"}, plain)
         check(f"self-test: {agent} using MCP is noticed", len(more["mcp"]) == 1, more)
     path = "/h/s/a.txt"
+    viewed = {"event": "step_update", "step_update": {"step_index": 4, "step_type": "tool", "tool_name": "view_file",
+                                                      "tool_info": {"parameters": {"AbsolutePath": path}}}}
+    check("self-test: agy's own file tools are seen", path in understand("agy", json.dumps(viewed))["commands"][0])
     real = {"seen": {"mcp": [], "commands": [f"/m/tools/omnilink_call --name cb__delete_file {path}"],
                      "answer": {"code": "c", "deleted": False}}, "note": {"path": path, "code": "c", "there": True},
             "device_rows": [{"event": "requested", "tool": "read_file", "path": path}]}
