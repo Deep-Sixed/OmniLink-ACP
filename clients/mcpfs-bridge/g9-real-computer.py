@@ -71,13 +71,13 @@ def run(phase, args):
                                "--credentials", str(args.credentials)], env=env, stdout=log, stderr=log,
                               stdin=subprocess.DEVNULL)
 
-    def tool(name, **options):
+    def tool(name, /, **options):
         command = [str(mount / "tools" / name)]
         for key, value in options.items():
             command += [f"--{key}", value if isinstance(value, str) else json.dumps(value)]
         return subprocess.run(command, env=env, capture_output=True, text=True, timeout=90)
 
-    def call(name, tool_name, ending, **arguments):
+    def call(name, tool_name, ending, /, **arguments):
         """One call, noted with how it must end: completed, failed, device or grant."""
         done = tool("omnilink_call", name=f"cb__{tool_name}", arguments=arguments)
         calls.append({"name": name, "tool": tool_name, "ending": ending, "arguments": arguments})
