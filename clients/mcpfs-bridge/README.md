@@ -88,7 +88,7 @@ MCPFS_TOOL_TIMEOUT=360 mcpfs-fusefs mount stdio:// /mnt/omnilink -- python /path
   and one that reaches the limit reports an error. Check before you repeat such a call:
   neither mcpfs nor the bridge does so by itself.
 - OmniLink runs at most 32 calls of one principal at a time, and answers any more with
-  "Tool is not permitted"; its audit log has the reason. Calls that waited for the gateway
+  "Gateway is busy; retry later"; its audit log has the reason. Calls that waited for the gateway
   all arrive at once when it is back.
 - A program that starts with a mount namespace of its own (a sandbox, a container) while
   the mount is up can hold a copy of it. mcpfs and the bridge then run on after
