@@ -44,14 +44,15 @@ credentials, a ContextBridge delegation, a URL query, or stdio `env` or `pass_en
 Set `"error_text": true` to show it (redact guardrails still apply), or `false` to
 withhold it from an upstream whose arguments or files hold a secret.
 
-## Experimental clients
+## Shell access with MCPFS
 
-Experimental: use OmniLink from any shell-capable agent or script on Linux, with the same
-authorization and auditing.
+On Linux, agents and scripts can use [MCPFS](clients/mcpfs-bridge/README.md)
+to discover and run OmniLink tools as shell commands. OmniLink checks permissions
+and audits each call under the mount's identity.
 
-[`clients/mcpfs-bridge`](clients/mcpfs-bridge/README.md) is a prototype that lets
-stdio-only MCP clients, such as mcpfs, use OmniLink. It is not part of the gateway, and
-installing `omnilink-acp` does not install it.
+Install the bridge separately from `omnilink-acp`. For agents that need separate
+permissions or audit trails, use a dedicated OS account and OmniLink principal
+for each agent. See the [setup and isolation limits](clients/mcpfs-bridge/qualification.md).
 
 ## Development
 

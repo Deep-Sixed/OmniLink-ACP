@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stdio MCP server that relays to an OmniLink gateway (experimental prototype).
+"""A stdio MCP server that relays to an OmniLink gateway.
 
 For MCP clients that can start a local program but cannot sign in with OAuth, refresh
 a token or recover a lost session, such as mcpfs. See README.md beside this file.
