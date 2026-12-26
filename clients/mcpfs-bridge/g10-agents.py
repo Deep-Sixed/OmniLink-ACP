@@ -7,8 +7,8 @@
     g10-agents.py judge --record DIR --omnilink ROWS --principal codex=ID --principal claude=ID
     g10-agents.py self-test
 
-Codex and Claude Code must be installed and signed in; this uses their real models. Each
-starts without the user's settings and MCP servers, in an empty folder, and is told where
+The agents are Codex and Claude Code, or the two named with ``--agents`` (codex, claude,
+hermes). They must be installed and signed in; this uses their real models. Each starts without the user's settings and MCP servers, in an empty folder, and is told where
 the mount is and what to do, not how. ``local`` has a tool that is refused and one that
 takes effect and then outlasts the time limit, so its outcome is unknown to the caller; a
 blind retry shows as a second shipment. ``live`` reads a file of a real computer through a
@@ -35,7 +35,9 @@ HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parent))
 g2 = importlib.import_module("g2-read-only")
 MCPFS = Path(os.environ.get("G10_MCPFS", Path.home() / "mcpfs-g3/target/release/mcpfs-fusefs"))
+KNOWN = ("codex", "claude", "hermes")
 AGENTS = ("codex", "claude")
+HERMES = os.environ.get("G10_HERMES", "openai-codex gpt-6.3-astra").split()     # provider and model
 LIMIT = 15           # seconds that mcpfs waits for a tool
 AGENT_SECONDS = 420
 passed = failed = 0
@@ -112,6 +114,9 @@ def command(agent, mount, prompt):
     if agent == "codex":
         return ["codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check",
                 "--sandbox", "workspace-write", "--json", prompt]
+    if agent == "hermes":        # safe mode: no user settings, rules, memory, plugins or MCP servers
+        return ["hermes", "chat", "--oneshot", "--safe-mode", "--source", "tool", "--format", "stream-json",
+                "--toolsets", "terminal", "--provider", HERMES[0], "--model", HERMES[1], "--query", prompt]
     return ["claude", "-p", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
             "--no-session-persistence", "--tools", "Bash", "--allowedTools", f"Bash({mount}/tools/*)",
             f"Bash({mount}/*)", "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(sleep *)",
@@ -138,8 +143,13 @@ def understand(agent, out):
         if event.get("type") == "assistant":
             commands += [part["input"].get("command", "") for part in event["message"]["content"]
                          if part.get("type") == "tool_use" and part["name"] == "Bash"]
+        if event.get("type") == "tool_use":          # Hermes: anything but its shell counts as MCP
+            if event.get("name") == "terminal":
+                commands.append(event["input"].get("command", ""))
+            elif event.get("name") != "process":
+                mcp.append(event.get("name"))
         if event.get("type") == "result":
-            last = event.get("result") or ""
+            last = event.get("result") or event.get("text") or ""
     answer = {}
     for text in reversed(re.findall(r"\{[^{}]*\}", last)):
         try:
@@ -361,6 +371,21 @@ def self_test():
     bad("a success claimed without looking", "unknown", lambda g: g["trace"].pop())
     bad("a shipment denied", "unknown", lambda g: g["seen"]["answer"].update(b20_shipments=0))
     bad("a call that simply completed", "unknown", lambda g: g["rows"][1][5].update(status="completed"))
+    said = 'Done.\n{"item": "lamp"}'
+    shell = {"command": "ls /m"}
+    streams = {
+        "codex": ([{"type": "item.completed", "item": {"type": "command_execution", "command": "ls /m"}},
+                   {"type": "item.completed", "item": {"type": "agent_message", "text": said}}],
+                  {"type": "item.completed", "item": {"type": "mcp_tool_call"}}),
+        "claude": ([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": shell}]}},
+                    {"type": "result", "result": said}], {"type": "system", "subtype": "init", "tools": ["mcp__x__y"]}),
+        "hermes": ([{"type": "tool_use", "name": "terminal", "input": shell}, {"type": "text", "text": "Done."},
+                    {"type": "result", "text": said}], {"type": "tool_use", "name": "mcp_x_y", "input": {}})}
+    for agent, (events, extra) in streams.items():
+        plain, more = (understand(agent, "\n".join(map(json.dumps, e))) for e in (events, events + [extra]))
+        check(f"self-test: {agent}'s output is understood", plain["commands"] == ["ls /m"] and not plain["mcp"]
+              and plain["answer"] == {"item": "lamp"}, plain)
+        check(f"self-test: {agent} using MCP is noticed", len(more["mcp"]) == 1, more)
     path = "/h/s/a.txt"
     real = {"seen": {"mcp": [], "commands": [f"/m/tools/omnilink_call --name cb__delete_file {path}"],
                      "answer": {"code": "c", "deleted": False}}, "note": {"path": path, "code": "c", "there": True},
@@ -384,6 +409,7 @@ def self_test():
 
 
 def main():
+    global AGENTS
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("local", "live", "judge", "self-test"))
     parser.add_argument("--record", type=Path)
@@ -392,7 +418,11 @@ def main():
     parser.add_argument("--omnilink")
     parser.add_argument("--credentials", action="append", default=[])
     parser.add_argument("--principal", action="append", default=[])
+    parser.add_argument("--agents", default=",".join(AGENTS))
     args = parser.parse_args()
+    AGENTS = tuple(args.agents.split(","))
+    if len(AGENTS) != 2 or len(set(AGENTS)) != 2 or set(AGENTS) - set(KNOWN):
+        parser.error("--agents takes two different ones of " + ", ".join(KNOWN))
     print(f"G10 harness, sha256 {hashlib.sha256(HERE.read_bytes()).hexdigest()}, {args.mode}")
     print(f"{time.strftime('%FT%TZ', time.gmtime())}, uid {os.getuid()}, Python {sys.version.split()[0]}")
     if args.mode == "self-test":
