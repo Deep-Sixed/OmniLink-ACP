@@ -95,3 +95,4 @@ The other failed runs came from the harnesses or the test machine.
   recorded as completed, although the agent saw an error.
 - **On SIGTERM, `v0.1.0` can take calls for some seconds that it no longer runs.** One listener closes and
   the others still accept. The bridge says that the outcome of such a call is unknown.
+  `v0.1.1` closes them together. **G2 to G6 and G8 have not been run again with it on WSL.**
