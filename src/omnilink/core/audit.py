@@ -27,6 +27,10 @@ ALLOWED_DETAIL_KEYS = frozenset({
     "stage", "mode", "context_id", "correlation", "admin_id", "role", "method", "path",
     "config_mode", "action", "oauth_client", "oauth_grant", "scope", "delegation", "device", "guardrail",
     "credential",
+    # Mission profiles and permission mirroring: the profile's name, the one it was
+    # duplicated from, a version number, an assignment ID, a review token, the
+    # principal permissions were mirrored from, and whether a change expanded them.
+    "profile", "from_profile", "version", "assignment", "review", "mirrored_from", "expands",
     # 7a: a delegation check's outcome, and whether the upstream confirmed a revocation.
     "check", "confirmed",
     # OmniLink Vault (5.3): where a per-principal binding's secret is, file or vault.

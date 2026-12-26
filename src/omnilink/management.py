@@ -131,6 +131,7 @@ from .core.registry import CURRENT_CAPABILITIES
 from .core.adapter import CancelResult, Mode, Status, TaskState
 from .core.admins import PERMISSIONS, ROLES, AdminIdentity, allowed
 from .core.hooks import Stage
+from .core.guardrails import KINDS as GUARDRAIL_KIND_STAGES
 from .core.tasks import OPERATIONS as TASK_OPERATIONS
 from .identifiers import PRINCIPAL_ID, valid_display_name
 from .core.audit import AuditUnavailable
@@ -180,7 +181,9 @@ def _capability(v: Any) -> bool:
 # Identifier fields: checked against what the registry holds (``Known``).
 IDENTIFIERS = {"namespace": "namespaces", "subject_id": "subjects", "target": "targets", "admin_id": "admins",
                "principal_id": "principals", "capability_id": "capabilities", "upstream_id": "upstreams",
-               "oauth_client": "oauth_clients", "oauth_grant": "oauth_grants", "delegation": "delegations"}
+               "oauth_client": "oauth_clients", "oauth_grant": "oauth_grants", "profile": "profiles",
+               "from_profile": "profiles", "mirrored_from": "principals", "guardrail": "guardrails",
+               "delegation": "delegations"}
 
 
 class Known:
@@ -197,6 +200,12 @@ class Known:
         self.upstreams = {r[0] for r in q("SELECT id FROM upstreams")}
         self.oauth_clients = {r[0] for r in q("SELECT client_id FROM oauth_clients")}
         self.oauth_grants = {r[0] for r in q("SELECT id FROM oauth_grants")}
+        self.profiles = {r[0] for r in q("SELECT name FROM mission_profiles")}
+        # Guardrail policies (5a-1) are deleted outright, so a name is known if a policy
+        # holds it now or the code recorded creating one under it.
+        self.guardrails = {r[0] for r in q("SELECT name FROM guardrails")} | \
+            {r[0] for r in q("SELECT json_extract(detail, '$.guardrail') FROM audit_events"
+                             " WHERE kind = 'guardrail.created'") if isinstance(r[0], str)}
         # Upstream authorizations (7a): OAuth delegations and per-principal credentials.
         self.delegations = {r[0] for r in q("SELECT id FROM delegations")} | \
             {r[0] for r in q("SELECT id FROM principal_credentials")}
@@ -223,7 +232,7 @@ AUDIT_EXPORT: dict[str, Callable[[Any], bool]] = {
     "admin_id": lambda v: isinstance(v, str) and bool(PRINCIPAL_ID.fullmatch(v)),
     "role": _enum(ROLES),
     "method": _enum(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")),
-    "action": lambda v: v in ACTIONS,
+    "action": lambda v: v in ACTIONS or v in GUARDRAIL_KINDS,
     "config_mode": _enum(("file", "registry")),
     # A refused client token's reason class; never the token or its hash.
     "auth_failure": _enum(("malformed", "unknown", "disabled", "expired", "inactive")),
@@ -233,6 +242,17 @@ AUDIT_EXPORT: dict[str, Callable[[Any], bool]] = {
     "oauth_client": lambda v: isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z0-9-]{1,64}", v)),
     "oauth_grant": lambda v: isinstance(v, str) and bool(_HEX.fullmatch(v)),
     "scope": lambda v: isinstance(v, str) and bool(v) and all(s in OAUTH_SCOPES for s in v.split(" ")),
+    # Mission profiles: names must name a profile the registry holds, the mirror source
+    # a principal; assignment IDs and review tokens are the planner's own hex.
+    "profile": lambda v: isinstance(v, str) and bool(PRINCIPAL_ID.fullmatch(v)),
+    "from_profile": lambda v: isinstance(v, str) and bool(PRINCIPAL_ID.fullmatch(v)),
+    "version": _integer,
+    "assignment": lambda v: isinstance(v, str) and bool(_HEX.fullmatch(v)),
+    "review": lambda v: isinstance(v, str) and bool(_HEX.fullmatch(v)),
+    "mirrored_from": lambda v: isinstance(v, str) and bool(PRINCIPAL_ID.fullmatch(v)),
+    "expands": lambda v: isinstance(v, bool),
+    # A guardrail policy's name (its grammar; and see ``Known.guardrails``).
+    "guardrail": lambda v: isinstance(v, str) and bool(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", v)),
     # Upstream authorizations (7a): an ID the registry holds, a check's outcome, and
     # whether the upstream confirmed a revocation.
     "delegation": lambda v: isinstance(v, str) and bool(_HEX.fullmatch(v)),
@@ -284,9 +304,17 @@ def _json(body: Any, status: int = 200) -> JSONResponse:
 MAX_BODY = 64 << 10
 ACTIONS = ("config.migrate", "client.create", "client.rotate", "client.enable", "client.disable", "client.expiry",
            "upstream.create", "upstream.update", "upstream.delete", "upstream.refresh", "grant.create",
-           "grant.revoke", "grant.reject", "grant.approve", "oauth_grant.revoke",
+           "grant.revoke", "grant.reject", "grant.approve", "oauth_grant.revoke", "client.profile",
+           "client.display_name",
+           "vault.approval", "vault.grant", "vault.revoke", "vault.name", "vault.unname", "vault.limits",
+           "vault.suspend", "vault.resume",
+           "guardrail.put", "guardrail.delete",
+           "profile.create", "profile.update", "profile.duplicate", "profile.retire", "permissions.apply",
+           "mirror.apply",
            "delegation.link", "delegation.revoke", "delegation.check",
            "credential.vault_reference")
+# A ``guardrail.*`` event records the policy's kind in ``action`` (5a-1).
+GUARDRAIL_KINDS = frozenset(GUARDRAIL_KIND_STAGES)
 
 
 class Unauthorized(Exception):
@@ -616,6 +644,16 @@ class Management:
             ("GET", "/agents", "read", self.agents),
             ("GET", "/oauth/grants", "read", self.oauth_grants),
             ("GET", "/guardrails", "read", self.guardrails),
+            # Mission profiles and permission mirroring. Previews change nothing: each
+            # plan is computed in a transaction that is rolled back.
+            ("GET", "/profiles", "read", self.profiles),
+            ("GET", "/profiles/{name}", "read", self.profile),
+            ("GET", "/profiles/{name}/versions/{version:int}", "read", self.profile_version),
+            ("POST", "/profiles/{name}/preview", "read", self.preview_profile),
+            ("GET", "/clients/{client}/permissions", "read", self.client_permissions),
+            ("GET", "/clients/{client}/delegation-template", "read", self.delegation_template),
+            ("POST", "/permissions/preview", "read", self.preview_permissions),
+            ("POST", "/mirror/preview", "read", self.preview_mirror),
             # Upstream authorizations and the gateway's addresses (7a).
             ("GET", "/endpoints", "read", self.endpoints_view),
             ("GET", "/delegations", "read", self.delegations_view),
@@ -647,6 +685,16 @@ class Management:
             # so both need the approve permission.
             ("PUT", "/guardrails/{name}", "approve", self.put_guardrail, ("registry",)),
             ("DELETE", "/guardrails/{name}", "approve", self.delete_guardrail, ("registry",)),
+            # Mission profiles. Creating, editing and duplicating one never gives anyone
+            # anything (assignments are pinned to their approved version); retiring only
+            # takes away. Assignments, restrictions and mirroring go through the planner:
+            # an expansion commits only with the review token of its exact plan.
+            ("POST", "/profiles", "write", self.create_profile, ("registry",)),
+            ("PUT", "/profiles/{name}", "write", self.update_profile, ("registry",)),
+            ("POST", "/profiles/{name}/duplicate", "write", self.duplicate_profile, ("registry",)),
+            ("POST", "/profiles/{name}/retire", "revoke", self.retire_profile, ("registry",)),
+            ("POST", "/permissions/apply", "approve", self.apply_permissions, ("registry",)),
+            ("POST", "/mirror", "approve", self.mirror, ("registry",)),
             # Upstream authorizations (7a) live in the database in either mode, as OAuth
             # grants do. Linking creates authority elsewhere (approve); a check rotates
             # tokens and may revoke here (write).
@@ -768,6 +816,8 @@ class Management:
                 return _json({"error": "forbidden"}, 403)
             try:
                 body = await handler(request, identity)
+            except Refused as exc:
+                body, status = {"error": exc.message}, exc.status
             except ValueError:
                 body, status = {"error": "bad request"}, 400
             else:
@@ -1895,7 +1945,7 @@ class Management:
 
         def fn(conn):
             return put(conn, self.runtime.registry.audit, policy, "api", admin_id=change.identity.id, takeover=True)
-        outcome = await change.run("guardrail.put", fn, target=name)
+        outcome = await change.run("guardrail.put", fn, guardrail=name)
         return {"name": name, "outcome": outcome}
 
     async def delete_guardrail(self, request: Request, change: Change, body: dict) -> dict:
@@ -1908,7 +1958,7 @@ class Management:
         def fn(conn):
             if not delete(conn, self.runtime.registry.audit, name, "api", admin_id=change.identity.id, takeover=True):
                 raise Refused(404, "no such guardrail")         # inside the transaction: nothing commits
-        await change.run("guardrail.delete", fn, target=name)
+        await change.run("guardrail.delete", fn, guardrail=name)
         return {"name": name, "deleted": True}
 
     async def revoke_grant(self, request: Request, change: Change, body: dict) -> dict:
@@ -1949,6 +1999,181 @@ class Management:
             done = await asyncio.to_thread(work)
         return {"client": client, "capability": capability, "done": done}
 
+    # -- mission profiles and permission mirroring -------------------------------------------------------
+
+    def _profiles(self):
+        from .core.profiles import Profiles
+        return Profiles(self._registry())
+
+    async def _planned(self, fn):
+        """Run a profile operation off the event loop; its refusals are fixed text."""
+        from .core.profiles import ProfileError
+
+        def work():
+            try:
+                return fn()
+            except ProfileError as exc:
+                raise Refused(exc.status, str(exc)) from exc
+        return await asyncio.to_thread(work)
+
+    def _registry_mode(self) -> None:
+        if self.runtime.mode != "registry":
+            raise Refused(409, "the configuration is owned by the file; migrate to registry mode first")
+
+    def _fresh_namespaces(self, namespaces) -> None:
+        for namespace in sorted(namespaces):
+            self._fresh(namespace)
+
+    @staticmethod
+    def _definition(body: dict, path_name: str) -> tuple[dict, int | None]:
+        """A profile definition from a ``PUT`` or a preview body, and its optional condition."""
+        body = dict(body)
+        if "name" in body and body.pop("name") != path_name:
+            raise Refused(400, "the profile name is the path's")
+        expected = body.pop("expected_version", None)
+        if expected is not None and not _int(expected):
+            raise Refused(400, "expected_version must be an integer")
+        return body, expected
+
+    async def profiles(self, request: Request, identity: AdminIdentity) -> list:
+        return await self._planned(self._profiles().listing)
+
+    async def profile(self, request: Request, identity: AdminIdentity) -> dict:
+        return await self._planned(lambda: self._profiles().get(request.path_params["name"]))
+
+    async def profile_version(self, request: Request, identity: AdminIdentity) -> dict:
+        return await self._planned(lambda: self._profiles().version(request.path_params["name"],
+                                                                    request.path_params["version"]))
+
+    async def client_permissions(self, request: Request, identity: AdminIdentity) -> dict:
+        """What a client holds and where each permission comes from: its own grants, its
+        groups', its profiles' and its restrictions, with conflicts and stale entries."""
+        return await self._planned(lambda: self._profiles().permissions(request.path_params["client"]))
+
+    async def delegation_template(self, request: Request, identity: AdminIdentity) -> dict:
+        """The ContextBridge delegation request a client's profiles suggest for a namespace.
+        Only a request: the delegation is approved, or not, in ContextBridge's consent."""
+        namespace = request.query_params.get("namespace")
+        if namespace is None:
+            raise Refused(400, "namespace is required")
+        return await self._planned(lambda: self._profiles().template(
+            request.path_params["client"], namespace, request.query_params.get("profile")))
+
+    async def preview_profile(self, request: Request, identity: AdminIdentity) -> dict:
+        """What a new version would take away from each client assigned the profile (it can
+        never give anything). Nothing is written."""
+        self._registry_mode()
+        body, expected = self._definition(await _body(request), request.path_params["name"])
+        return await self._planned(lambda: self._profiles().update(request.path_params["name"], body,
+                                                                   expected_version=expected, preview=True))
+
+    async def preview_permissions(self, request: Request, identity: AdminIdentity) -> dict:
+        """The plan for assignments and restrictions: per client, the additions,
+        restrictions, conflicts, stale entries and effective permissions, and the review
+        token an expansion must be applied with. Nothing is written."""
+        self._registry_mode()
+        body = _fields(await _body(request), {"changes"}, {"changes"})
+        return await self._planned(lambda: self._profiles().preview(body["changes"]))
+
+    _MIRROR_FIELDS = {"source", "target", "grants", "profiles", "restrictions", "namespaces", "capabilities"}
+
+    def _mirror_options(self, body: dict) -> dict:
+        for key in ("source", "target"):
+            if not isinstance(body[key], str) or not PRINCIPAL_ID.fullmatch(body[key]):
+                raise Refused(400, "source and target must be client ids")
+        return {k: body[k] for k in self._MIRROR_FIELDS if k in body}
+
+    async def preview_mirror(self, request: Request, identity: AdminIdentity) -> dict:
+        """The plan for mirroring one client's selected active permissions onto another:
+        what is mirrored, what is skipped and why, the target's additions, restrictions and
+        conflicts, and the review token. Nothing is written."""
+        self._registry_mode()
+        body = _fields(await _body(request), self._MIRROR_FIELDS, {"source", "target"})
+        options = self._mirror_options(body)
+        return await self._planned(lambda: self._profiles().mirror(**options, preview=True))
+
+    async def create_profile(self, request: Request, change: Change, body: dict) -> dict:
+        body = dict(body)
+        name = body.pop("name", None)
+        if not isinstance(name, str) or not PRINCIPAL_ID.fullmatch(name):
+            raise Refused(400, "profile name must match [a-z][a-z0-9-]{0,63}")
+
+        def fn(conn):
+            return self._planned_sync(lambda: self._profiles().create(
+                name, body, by=change.identity.id, check=lambda conn_, namespaces: self._fresh_namespaces(namespaces)))
+
+        async with _sync_lock(self._registry()):
+            return await change.run("profile.create", fn, profile=name)
+
+    @staticmethod
+    def _planned_sync(fn):
+        from .core.profiles import ProfileError
+        try:
+            return fn()
+        except ProfileError as exc:
+            raise Refused(exc.status, str(exc)) from exc
+
+    async def update_profile(self, request: Request, change: Change, body: dict) -> dict:
+        """A new version of the profile. Its restrictions reach every assigned client at once
+        (listed in the response); its additions reach none until approved for each."""
+        name = request.path_params["name"]
+        definition, expected = self._definition(body, name)
+
+        def fn(conn):
+            return self._planned_sync(lambda: self._profiles().update(
+                name, definition, expected_version=expected, by=change.identity.id,
+                check=lambda conn_, namespaces: self._fresh_namespaces(namespaces)))
+
+        async with _sync_lock(self._registry()):
+            return await change.run("profile.update", fn, profile=name if PRINCIPAL_ID.fullmatch(name) else None)
+
+    async def duplicate_profile(self, request: Request, change: Change, body: dict) -> dict:
+        _fields(body, {"name", "version"}, {"name"})
+        if not isinstance(body["name"], str) or not PRINCIPAL_ID.fullmatch(body["name"]):
+            raise Refused(400, "profile name must match [a-z][a-z0-9-]{0,63}")
+        if "version" in body and not _int(body["version"]):
+            raise Refused(400, "version must be an integer")
+        name = request.path_params["name"]
+        return await change.run("profile.duplicate", lambda conn: self._planned_sync(
+            lambda: self._profiles().duplicate(name, body["name"], version=body.get("version"),
+                                               by=change.identity.id)), profile=body["name"])
+
+    async def retire_profile(self, request: Request, change: Change, body: dict) -> dict:
+        """Retire for good: its allows stop at once for every client assigned it."""
+        _fields(body, set())
+        name = request.path_params["name"]
+        return await change.run("profile.retire", lambda conn: self._planned_sync(
+            lambda: self._profiles().retire(name, by=change.identity.id)),
+            profile=name if PRINCIPAL_ID.fullmatch(name) else None)
+
+    async def apply_permissions(self, request: Request, change: Change, body: dict) -> dict:
+        """Apply assignments and restrictions atomically. A plan that expands any client's
+        permissions commits only with the review token ``/permissions/preview`` returned
+        for exactly this plan, recomputed here inside the applying transaction."""
+        _fields(body, {"changes", "review"}, {"changes"})
+
+        def fn(conn):
+            return self._planned_sync(lambda: self._profiles().apply(
+                body["changes"], review=body.get("review"), by=change.identity.id,
+                may_expand=lambda: allowed(change.identity, "approve"), fresh=self._fresh_namespaces))
+
+        async with _sync_lock(self._registry()):
+            return await change.run("permissions.apply", fn)
+
+    async def mirror(self, request: Request, change: Change, body: dict) -> dict:
+        """Mirror a client's selected active permissions onto another, atomically, with the
+        review token ``/mirror/preview`` returned for exactly this plan when it expands the
+        target. Never copies credentials, tokens, delegations or identities."""
+        _fields(body, self._MIRROR_FIELDS | {"review"}, {"source", "target"})
+        options = self._mirror_options(body)
+
+        def fn(conn):
+            return self._planned_sync(lambda: self._profiles().mirror(
+                **options, review=body.get("review"), by=change.identity.id,
+                may_expand=lambda: allowed(change.identity, "approve"), fresh=self._fresh_namespaces))
+
+        async with _sync_lock(self._registry()):
+            return await change.run("mirror.apply", fn, mirrored_from=options["source"], subject_id=options["target"])
     # -- the gateway's addresses and upstream authorizations (7a) ----------------------------------
 
     async def endpoints_view(self, request: Request, identity: AdminIdentity) -> dict:

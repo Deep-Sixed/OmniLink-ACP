@@ -308,11 +308,12 @@ async def test_a_viewer_reads_everything_and_is_offered_no_change(registry_conso
     assert await c.page.text_content('#identity') == 'watcher' and await c.page.text_content('#role') == 'viewer'
     views = await c.page.eval_on_selector_all('#nav button', 'bs => bs.map(b => b.dataset.view)')
     assert views == ['overview', 'endpoints', 'clients', 'upstreams', 'capabilities', 'grants', 'delegations',
-                     'approvals', 'audit', 'admins', 'oauth', 'vault']
+                     'approvals', 'audit', 'admins', 'oauth', 'vault', 'profiles']
     assert await c.page.text_content('#health-status .value') == 'Ready'
     held = await c.page.eval_on_selector_all('.perm.on', 'ps => ps.map(p => p.textContent)')
     assert held == ['VIEW']                                          # the viewer's permissions, shown
-    for view in ('upstreams', 'capabilities', 'clients', 'grants', 'approvals', 'oauth', 'endpoints', 'delegations'):
+    for view in ('upstreams', 'capabilities', 'clients', 'grants', 'approvals', 'oauth', 'endpoints', 'delegations',
+                 'profiles'):
         await c.go(view)
         assert await c.page.locator('main button[data-action]').count() == 0, view
         assert await c.page.locator('main textarea, #new-client').count() == 0, view
@@ -1210,3 +1211,137 @@ async def test_the_oauth_view_lists_grants_and_revokes_them(tmp_path):
         assert {g['id']: g['state'] for g in OAuthState(c.runtime.store, None).grants()}[other] == 'revoked'
         await c.page.wait_for_selector('main[data-ready="oauth"]')
         assert 'Revoked' in await c.page.locator(f'tr[data-oauth-grant="{other}"]').inner_text()
+
+
+# -- mission profiles ------------------------------------------------------------------------------------
+
+@browser_test
+async def test_a_profile_is_created_assigned_after_review_edited_and_retired(registry_console):
+    c = registry_console
+    await c.sign_in(c.setup.tokens['admin'])
+    await c.go('profiles')
+    await c.page.fill('#new-profile', 'echoer')
+    await c.page.fill('#new-profile-description', '<img src=x id=injected> research')
+    await c.page.check('input[name=profile-capability][value="mcp:mock/echo"]')
+    await c.page.click('#create-profile button[type=submit]')
+    await c.page.wait_for_selector('#profile-detail[data-profile="echoer"]')
+    assert await c.page.locator('#injected').count() == 0                  # rendered as text
+    assert await c.page.locator('#profile-detail [data-allow="mcp:mock/echo"]').count() == 1
+    with pytest.raises(Exception):
+        await c.tool(c.setup.bob)
+    # Assigning is previewed: the plan lists what it gives, and applying sends its review token.
+    await c.page.select_option('#assign-client', 'bob')
+    await c.page.click('#assign-form button[type=submit]')
+    await c.page.wait_for_selector('#plan-card[data-expands="true"]')
+    gives = await c.page.inner_text('#plan-card [data-plan-client="bob"] [data-list="additions"]')
+    assert 'allow capability mcp:mock/echo' in gives
+    applied = [u for u, _ in c.requests if u.endswith('/api/v1/permissions/apply')]
+    assert applied == []                                                  # a preview changes nothing
+    await c.page.click('#apply-plan')
+    assert 'Assigned echoer to bob' in await c.notice()
+    await c.page.wait_for_selector('#profile-detail [data-assignment="bob"]')
+    assert await c.tool(c.setup.bob) == 'x'
+    # A new version without echo takes it away from bob at once.
+    definition = json.loads(await c.page.input_value('#edit-profile'))
+    definition['allow'] = []
+    await c.page.fill('#edit-profile', json.dumps(definition))
+    await c.page.click('#edit-form button[type=submit]')
+    assert 'Saved echoer version 2' in await c.notice()
+    with pytest.raises(Exception):
+        await c.tool(c.setup.bob)
+    await c.page.wait_for_selector('#profile-detail h2:has-text("version 2")')          # the page rebuilt
+    await c.page.click('#retire-profile')
+    await c.page.wait_for_selector('#notice:has-text("Retired echoer")')
+    await c.page.wait_for_selector('tr[data-profile="echoer"].dim')
+    assert await c.page.locator('#assign-form, #edit-form').count() == 0     # a retired profile is frozen
+    assert not [m for m in c.messages if 'pageerror' in m]
+
+
+@browser_test
+async def test_a_clients_permissions_are_restricted_and_mirrored_after_review(registry_console):
+    c = registry_console
+    await c.sign_in(c.setup.tokens['admin'])
+    await c.go('clients')
+    await c.page.click('tr[data-client="alice"] button[data-open="alice"]')
+    await c.page.wait_for_selector('#permissions-card')
+    assert 'direct' in await c.page.inner_text('#permissions-card [data-holds="mcp:mock/echo"]')
+    assert 'does not end its access to secrets' in await c.page.inner_text('#permissions-card #vault-separate')
+    await c.page.select_option('#mirror-target', 'bob')
+    await c.page.fill('#mirror-namespaces', 'mock')
+    await c.page.click('#mirror-form button[type=submit]')
+    await c.page.wait_for_selector('#plan-card[data-expands="true"]')
+    assert 'mcp:mock/echo' in await c.page.inner_text('#plan-card [data-list="mirrored"]')
+    await c.page.click('#apply-plan')
+    assert "Mirrored alice's permissions to bob" in await c.notice()
+    assert await c.tool(c.setup.bob) == 'x'
+    # A restriction is planned too, needs no review token, and applies at once.
+    await c.page.wait_for_selector('main[data-ready="clients"]')
+    await c.page.click('tr[data-client="bob"] button[data-open="bob"]')
+    await c.page.wait_for_selector('#permissions-card #restrictions')
+    await c.page.fill('#restrictions', json.dumps({'deny': ['mcp:mock/echo']}))
+    await c.page.click('#restrict-form button[type=submit]')
+    await c.page.wait_for_selector('#plan-card[data-expands="false"]')
+    await c.page.click('#apply-plan')
+    assert 'Changed the restrictions of bob' in await c.notice()
+    with pytest.raises(Exception):
+        await c.tool(c.setup.bob)
+    assert await c.tool(c.setup.alice) == 'x'                              # alice is untouched
+    applied = [json.loads(e['detail']) for e in c.runtime.registry.audit.events('permissions.applied')]
+    assert applied[-1]['expands'] is False
+    assert not [m for m in c.messages if 'pageerror' in m]
+
+
+@browser_test
+async def test_a_viewer_sees_profiles_and_permissions_without_any_change_control(registry_console):
+    c = registry_console
+    from omnilink.core.profiles import Profiles
+    profiles = Profiles(c.runtime.registry)
+    authority = dict(zip(('upstream_id', 'upstream_revision', 'capability_revision', 'activation'),
+                         c.runtime.registry.binding_for('capability', 'mcp:mock/echo').authority()))
+    profiles.create('echoer', {'allow': [{'capability': 'mcp:mock/echo', 'authority': authority}]})
+    await c.sign_in(c.setup.tokens['viewer'])
+    await c.go('profiles')
+    await c.page.click('button[data-open="echoer"]')
+    await c.page.wait_for_selector('#profile-detail[data-profile="echoer"]')
+    assert await c.page.locator('main form, main textarea, #retire-profile, main button[data-action]').count() == 0
+    await c.go('clients')
+    await c.page.click('tr[data-client="alice"] button[data-open="alice"]')
+    await c.page.wait_for_selector('#permissions-card')
+    assert await c.page.locator('#permissions-card form, #permissions-card textarea').count() == 0
+    assert not [u for u, _ in c.requests if '/preview' in u or u.endswith('/apply') or u.endswith('/mirror')]
+
+
+@browser_test
+async def test_a_profile_is_created_with_device_limits_and_a_delegation_template(registry_console):
+    c = registry_console
+    c.runtime.registry.register_upstream('cb', 'mcp', {'transport': 'contextbridge', 'url': 'https://cb.example/mcp',
+                                                       'resource': 'https://cb.example/mcp', 'catalogue': '/cb.json'},
+                                         flags={'requires_delegation': True})
+    await c.sign_in(c.setup.tokens['admin'])
+    await c.go('profiles')
+    form = '#create-profile [data-contextbridge="cb"]'
+    # A template may not ask for a device the limit excludes: the API refuses, nothing is created.
+    await c.page.fill('#new-profile', 'field')
+    await c.page.select_option(f'{form} [data-limit-mode="cb"]', 'only')
+    await c.page.fill(f'{form} [data-limit-devices="cb"]', 'laptop, desk')
+    await c.page.check(f'{form} [data-template-scope="cb"][value="computer:read"]')
+    await c.page.fill(f'{form} [data-template-devices="cb"]', 'rig')
+    await c.page.click('#create-profile button[type=submit]')
+    assert 'device limits do not permit' in await c.notice()
+    assert c.runtime.store.query('SELECT * FROM mission_profiles') == []
+    await c.page.fill(f'{form} [data-template-devices="cb"]', 'laptop')
+    await c.page.click('#create-profile button[type=submit]')
+    await c.page.wait_for_selector('#profile-detail[data-profile="field"]')
+    assert 'cb: desk, laptop' in await c.page.inner_text('#profile-detail [data-list="devices"]')
+    assert 'computer:read' in await c.page.inner_text('#profile-detail [data-list="templates"]')
+    from omnilink.core.profiles import Profiles
+    definition = Profiles(c.runtime.registry).get('field')['definition']
+    assert definition['devices'] == {'cb': ['desk', 'laptop']}
+    assert definition['contextbridge'] == {'cb': {'scopes': ['computer:read'], 'devices': ['laptop']}}
+    # Left alone, a ContextBridge upstream adds neither a limit nor a template.
+    await c.page.fill('#new-profile', 'plain')
+    await c.page.click('#create-profile button[type=submit]')
+    await c.page.wait_for_selector('#profile-detail[data-profile="plain"]')
+    plain = Profiles(c.runtime.registry).get('plain')['definition']
+    assert plain['devices'] == {} and plain['contextbridge'] == {}
+    assert not [m for m in c.messages if 'pageerror' in m]

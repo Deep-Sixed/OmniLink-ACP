@@ -591,12 +591,15 @@
     ['Vault', [['vault', '12', 'Vault'], ['secrets', '13', 'Secrets'], ['vault-access', '14', 'Access'],
                ['bindings', '15', 'Bindings'],
                ['vault-health', '16', 'Health'], ['vault-backend', '17', 'Backend']]],
+    // After Vault, whose page numbers its documents refer to.
+    ['Missions', [['profiles', '18', 'Mission profiles']]],
   ];
   const ADMIN_VIEWS = new Set(['secrets', 'vault-access', 'bindings', 'vault-health', 'vault-backend']);
   const TITLES = {overview: ['Control plane', 'Overview'], endpoints: ['Control plane', 'Endpoints'],
                   clients: ['Registry', 'Clients'],
                   upstreams: ['Registry', 'Upstreams'], capabilities: ['Registry', 'Capabilities'],
                   grants: ['Registry', 'Grants'], delegations: ['Governance', 'Delegations'],
+                  profiles: ['Missions', 'Mission profiles'],
                   approvals: ['Governance', 'Approvals'],
                   audit: ['Governance', 'Audit'], admins: ['Governance', 'Administrators'],
                   oauth: ['Governance', 'OAuth access'], vault: ['Vault', 'Vault'], secrets: ['Vault', 'Secrets'],
@@ -1136,7 +1139,8 @@
         el('td', {class: susp ? 'strong' : null, text: grants === null ? '—' : String(susp)}),
         el('td', {text: c.has_token ? 'set' : 'none'}),
         el('td', {text: c.expires_at || 'never'}),
-        el('td', {class: 'actions'}, editable ? [
+        el('td', {class: 'actions'}, el('button', {class: 'btn btn-ghost', text: 'Permissions', 'data-open': c.id,
+          onclick: () => showPermissions(ctx, c.id, clients)}), editable ? [
           can(ctx, 'write') ? renameButton(ctx, c) : null,
           can(ctx, 'write') ? el('button', {class: 'btn btn-ghost', text: 'Rotate', 'data-action': 'rotate', onclick: async () => {
             if (!live(ctx) || changing()) return;
@@ -1995,6 +1999,449 @@
       }
       return;
     }
+  }
+
+  // -- mission profiles ----------------------------------------------------------------------
+  //
+  // Profiles, assignments, restrictions and mirroring are all API calls. A change that
+  // could give a client anything is first previewed (/permissions/preview,
+  // /mirror/preview): the plan dialog shows exactly what it adds, takes away and
+  // conflicts with, and applying sends the plan's review token, which the server checks
+  // against the plan it recomputes. A change that only restricts needs no token.
+
+  let openProfile = null;                       // the profile shown in detail on the Profiles view
+
+  const SKIP_TEXT = {not_current: 'the source\'s grant is bound to authority that changed',
+    denied_for_target: 'the target explicitly denies it', suspended_for_target: 'the target\'s grant is suspended ' +
+    '(review it under Approvals)', not_held_by_source: 'the source does not hold it',
+    profile_retired: 'the profile is retired', assigned_differently_to_target: 'the target holds this profile ' +
+    'at another version or with other restrictions'};
+  const DELEGATION_STATE = {not_required: 'not needed', linked: 'linked', missing: 'missing: link it under Delegations'};
+
+  function targetText(a) {
+    return `${a.kind} ${a.target}`;
+  }
+
+  function planChange(a) {
+    if (a.change === 'devices') {
+      return `devices on ${a.namespace}: ${a.devices === null ? 'no limit' : a.devices.join(', ') || 'none permitted'}`;
+    }
+    const scopes = a.scopes && a.scopes.length ? ` · scopes ${a.scopes.join(' ')}` : '';
+    const from = a.sources && a.sources.length ? ` · from ${a.sources.join(', ')}` : '';
+    return {allow: `allow ${targetText(a)}${scopes}${from}`, scopes: `more scopes on ${targetText(a)}${scopes}`,
+            deny_removed: `deny lifted on ${targetText(a)}`, allow_removed: `no longer allowed: ${targetText(a)}`,
+            scopes_removed: `fewer scopes on ${targetText(a)}${scopes}`, deny: `deny ${targetText(a)}${from}`}[a.change]
+      || `${a.change} ${targetText(a)}`;
+  }
+
+  function conflictText(c) {
+    if (c.conflict === 'explicit_deny') {
+      return `${c.target}: allowed by ${c.allowed_by.join(', ')}, denied by ${c.denied_by.join(', ')}. The deny wins.`;
+    }
+    if (c.conflict === 'device_limits_differ') {
+      return `devices on ${c.namespace} are limited differently by ${c.limited_by.join(', ')}; only ` +
+             `${c.devices.join(', ') || 'none'} remain.`;
+    }
+    if (c.conflict === 'no_device_permitted') return `no device on ${c.namespace} is permitted (${c.limited_by.join(', ')}).`;
+    return c.conflict;
+  }
+
+  function staleText(e) {
+    return `${e.kind} ${e.target} from ${e.source}: its authority is no longer current, so it gives nothing.`;
+  }
+
+  function bullets(id, items, empty) {
+    return items.length ? el('ul', {class: 'rebinds', 'data-list': id}, items.map(t => el('li', {text: t})))
+      : el('div', {class: 'muted', 'data-list': id, text: empty});
+  }
+
+  function effectiveTable(effective) {
+    return table(['Capability', 'Local decision', 'Delegation'], effective.capabilities.map(c => el('tr', {},
+      el('td', {class: 'strong', text: c.capability}),
+      stateCell(c.allowed ? 'held' : 'idle', c.allowed ? 'Allowed' : c.reason),
+      el('td', {text: c.delegation === null ? '—' : DELEGATION_STATE[c.delegation] || c.delegation}))),
+      'No capability.');
+  }
+
+  function principalPlan(client, entry) {
+    return el('div', {class: 'section', 'data-plan-client': client},
+      el('h3', {text: client}),
+      el('div', {class: 'kicker', text: 'Gives'}), bullets('additions', entry.additions.map(planChange), 'Nothing.'),
+      el('div', {class: 'kicker', text: 'Takes away'}), bullets('restrictions', entry.restrictions.map(planChange), 'Nothing.'),
+      el('div', {class: 'kicker', text: 'Conflicts'}), bullets('conflicts', entry.conflicts.map(conflictText), 'None.'),
+      entry.stale.length ? [el('div', {class: 'kicker', text: 'Stale'}), bullets('stale', entry.stale.map(staleText), '')]
+        : null,
+      el('div', {class: 'kicker', text: 'What the client could call afterwards'}), effectiveTable(entry.effective));
+  }
+
+  // The plan dialog. ``apply(review)`` makes the change; it is offered only where the
+  // API would accept it (registry mode, the approve permission).
+  function showPlan(ctx, title, plan, apply) {
+    if (!live(ctx)) return;
+    const allowed = registryMode(ctx) && can(ctx, 'approve');
+    const clients = Object.keys(plan.principals);
+    const button = el('button', {class: 'btn btn-primary', id: 'apply-plan', disabled: !allowed,
+      text: plan.expands ? 'Apply with review token' : 'Apply', onclick: async () => {
+        if (!live(ctx) || !window.confirm(plan.expands
+          ? `Apply this change? It gives ${clients.join(', ')} the permissions listed, and nothing else.`
+          : 'Apply this change? It only takes permissions away.')) return;
+        await apply(plan.review);
+      }});
+    const mirrored = plan.mirrored ? [
+      el('div', {class: 'kicker', text: 'Mirrored'}),
+      bullets('mirrored', plan.mirrored.map(m => m.mirror === 'profile' ? `profile ${m.profile} at version ${m.version}`
+        : m.mirror === 'restrictions' ? 'the source\'s restrictions, added to the target\'s'
+          : `${m.mirror} ${m.kind} ${m.target}`), 'Nothing.'),
+      el('div', {class: 'kicker', text: 'Skipped'}),
+      bullets('skipped', plan.skipped.map(k => `${k.profile ? `profile ${k.profile}` : `${k.kind} ${k.target}`}: ` +
+        (SKIP_TEXT[k.reason] || k.reason)), 'Nothing.')] : [];
+    const dialog = el('div', {class: 'backdrop', onclick: (event) => { if (event.target === event.currentTarget) closeDialog(); }},
+      el('div', {class: 'dialog', id: 'plan-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'plan-title',
+                 'data-expands': plan.expands ? 'true' : 'false'},
+        el('div', {class: 'kicker', text: plan.expands ? 'Expands permissions · review required'
+                                                       : 'Restricts only · no review needed'}),
+        el('div', {class: 'dialog-title', id: 'plan-title', text: title}),
+        el('p', {class: 'muted', text: 'Computed by the server and rolled back: nothing has changed yet. Applying ' +
+          'recomputes the plan; if anything it depends on changed meanwhile, it is refused and must be previewed again.'}),
+        ...mirrored,
+        clients.map(c => principalPlan(c, plan.principals[c])),
+        el('div', {class: 'facts'}, el('div', {text: 'Review token'}), el('div', {class: 'mono', id: 'plan-review', text: plan.review})),
+        allowed ? null : el('div', {class: 'untrusted', text: registryMode(ctx)
+          ? 'The approve permission is not held: the API would refuse it.' : 'File mode: profiles need registry mode.'}),
+        el('div', {class: 'dialog-actions'}, el('button', {class: 'btn btn-secondary', text: 'Cancel', onclick: closeDialog}),
+          button)));
+    quiet();
+    clear(document.getElementById('dialog-root')).append(dialog);
+    button.focus();
+  }
+
+  // Preview ``changes`` and show the plan; applying sends them with its review token.
+  async function previewChanges(ctx, title, changes, success) {
+    const plan = await change(ctx, 'POST', '/permissions/preview', {changes});
+    if (!plan || !live(ctx)) return;
+    showPlan(ctx, title, plan, async (review) => {
+      const body = plan.expands ? {changes, review} : {changes};
+      const done = await change(ctx, 'POST', '/permissions/apply', body, success);
+      if (done) await render();
+    });
+  }
+
+  function jsonOrNull(text, what) {
+    if (!text.trim()) return {};
+    try {
+      const value = JSON.parse(text);
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value;
+    } catch (_) {
+      // reported below
+    }
+    notify(`${what} must be a JSON object.`, false);
+    return null;
+  }
+
+  function listOf(text) {
+    return text.split(/[\s,]+/).filter(Boolean);
+  }
+
+  VIEW_BUILDERS.profiles = async (ctx, content) => {
+    const [profiles, clients, caps, upstreams] = await load(ctx, '/profiles', '/clients', '/capabilities', '/upstreams');
+    if (profiles === null) {
+      content.append(unavailable('the mission profiles'));
+      return;
+    }
+    content.append(lede('A mission profile is a reusable set of permissions, each bound to the authority it was ' +
+      'reviewed against. Assigning one is previewed and applied with its review token; editing one only ever takes ' +
+      'away from the clients that hold it, until each is approved for the new version.'));
+    if (!registryMode(ctx)) {
+      content.append(el('p', {class: 'callout', id: 'profiles-file-mode',
+                              text: 'Mission profiles are managed in registry mode. Migrate from the Overview first.'}));
+    }
+    if (openProfile !== null && !profiles.some(p => p.name === openProfile)) openProfile = null;
+    content.append(table(['Profile', 'State', 'Version', 'Assigned to', 'Description', ''], profiles.map(p =>
+      el('tr', {'data-profile': p.name, class: p.state === 'active' ? null : 'dim'},
+        el('td', {class: 'strong', text: p.name}),
+        stateCell(p.state === 'active' ? 'held' : 'revoked', p.state === 'active' ? 'Active' : 'Retired'),
+        el('td', {text: `v${p.current_version}`}), el('td', {text: String(p.assignments)}),
+        el('td', {class: 'muted', text: p.description || '—'}),
+        el('td', {class: 'actions'}, el('button', {class: 'btn btn-ghost', 'data-open': p.name,
+          text: openProfile === p.name ? 'Shown below' : 'Open', onclick: async () => {
+            if (changing()) return;
+            openProfile = p.name;
+            await render();
+          }})))), 'No mission profiles yet.'));
+    if (openProfile !== null) content.append(await profileDetail(ctx, openProfile, clients || []));
+    if (registryMode(ctx) && can(ctx, 'write')) {
+      content.append(caps === null || upstreams === null ? unavailable('the capabilities and upstreams to build a profile from')
+        : createProfile(ctx, caps, upstreams.filter(u => u.transport === 'contextbridge').map(u => u.namespace)));
+    }
+  };
+
+  // Device limits and a delegation template for one ContextBridge upstream. A limit only
+  // narrows what a delegation lets a holder name; a template only fills in the request
+  // for a delegation, which the upstream's owner still approves (or not).
+  function contextBridgeFields(namespace) {
+    const mode = el('select', {'data-limit-mode': namespace, 'aria-label': `Device limit on ${namespace}`},
+      el('option', {value: 'none', text: 'No device limit'}), el('option', {value: 'only', text: 'Only these devices'}));
+    const limit = el('input', {class: 'input', 'data-limit-devices': namespace, autocomplete: 'off',
+                               placeholder: 'laptop, desk (empty: no device)', 'aria-label': `Devices allowed on ${namespace}`});
+    const devices = el('input', {class: 'input', 'data-template-devices': namespace, autocomplete: 'off',
+                                 placeholder: 'devices to request', 'aria-label': `Devices to request on ${namespace}`});
+    return el('div', {class: 'section', 'data-contextbridge': namespace},
+      el('h3', {text: `${namespace} (ContextBridge)`}),
+      el('div', {class: 'inline'}, mode, limit),
+      el('div', {class: 'muted', text: 'Delegation template: what to request when linking a holder. The owner still ' +
+                                       'approves it in the upstream.'}),
+      el('div', {class: 'inline'}, SCOPES.map(sc => el('label', {class: 'scope'},
+        el('input', {type: 'checkbox', 'data-template-scope': namespace, value: sc}), sc))),
+      el('div', {class: 'inline'}, devices));
+  }
+
+  // ``{devices, contextbridge}`` from the fields above; a namespace left alone adds nothing.
+  function contextBridgeValues(form, namespaces) {
+    const devices = {}, contextbridge = {};
+    for (const ns of namespaces) {
+      const pick = (attr) => form.querySelector(`[${attr}="${ns}"]`);
+      if (pick('data-limit-mode').value === 'only') devices[ns] = listOf(pick('data-limit-devices').value);
+      const scopes = [...form.querySelectorAll(`[data-template-scope="${ns}"]:checked`)].map(i => i.value);
+      const wanted = listOf(pick('data-template-devices').value);
+      if (scopes.length || wanted.length) contextbridge[ns] = {scopes, devices: wanted};
+    }
+    return {devices, contextbridge};
+  }
+
+  function createProfile(ctx, caps, bridges) {
+    const name = el('input', {id: 'new-profile', class: 'input', autocomplete: 'off', placeholder: 'profile name',
+                              pattern: '[a-z][a-z0-9-]{0,63}', required: true});
+    const description = el('input', {id: 'new-profile-description', class: 'input', autocomplete: 'off',
+                                     placeholder: 'description', maxlength: '500'});
+    const deny = el('input', {id: 'new-profile-deny', class: 'input', autocomplete: 'off',
+                              placeholder: 'deny: namespaces or capability IDs'});
+    const reviewable = caps.filter(c => c.authority !== null);
+    const picks = reviewable.map(c => el('label', {class: 'scope'},
+      el('input', {type: 'checkbox', name: 'profile-capability', value: c.capability_id}), c.capability_id));
+    return panel('Create a profile',
+      lede('Each capability is bound to the authority shown under Capabilities now. A new profile is assigned to no one.'),
+      el('form', {class: 'section', id: 'create-profile', autocomplete: 'off', onsubmit: async (event) => {
+        event.preventDefault();
+        const chosen = new Set([...event.target.querySelectorAll('input[name=profile-capability]:checked')].map(i => i.value));
+        const allow = reviewable.filter(c => chosen.has(c.capability_id))
+          .map(c => ({capability: c.capability_id, authority: c.authority}));
+        const data = await change(ctx, 'POST', '/profiles', {name: name.value.trim(), description: description.value,
+          allow, deny: listOf(deny.value), ...contextBridgeValues(event.target, bridges)},
+          `Created profile ${name.value.trim()}.`);
+        if (data) {
+          openProfile = data.name;
+          await render();
+        }
+      }}, el('div', {class: 'inline'}, name, description, deny),
+        el('div', {class: 'inline'}, picks.length ? picks : el('span', {class: 'muted', text: 'No reviewable capability.'})),
+        bridges.length ? bridges.map(contextBridgeFields)
+          : el('p', {class: 'muted', id: 'no-contextbridge', text: 'No ContextBridge upstream is registered, so there are ' +
+                                                                   'no device limits or templates to set.'}),
+        el('div', {}, el('button', {type: 'submit', class: 'btn btn-primary', text: 'Create profile'}))));
+  }
+
+  // What GET /profiles/{name} shows, in the form PUT takes (the read-only marks dropped).
+  function editable(definition) {
+    return {description: definition.description,
+            allow: definition.allow.map(a => a.kind === 'upstream'
+              ? {upstream: a.target, authority: a.authority, scopes: a.scopes}
+              : {capability: a.target, authority: a.authority, scopes: a.scopes}),
+            deny: definition.deny.map(d => d.target), devices: definition.devices, contextbridge: definition.contextbridge};
+  }
+
+  async function profileDetail(ctx, name, clients) {
+    const result = await api(ctx.session, 'GET', `/profiles/${encodeURIComponent(name)}`);
+    if (!result.ok) return unavailable(`profile ${name}`);
+    const p = result.data, d = p.definition;
+    const active = p.state === 'active', registry = registryMode(ctx);
+    const path = `/profiles/${encodeURIComponent(p.name)}`;
+    const box = panel(`${p.name} · version ${p.current_version} · ${active ? 'active' : 'retired'}`,
+      d.description ? lede(d.description) : null,
+      p.duplicated_from ? el('p', {class: 'muted', text: `Duplicated from ${p.duplicated_from.profile || 'a profile'} ` +
+                                                         `version ${p.duplicated_from.version}.`}) : null,
+      el('h3', {text: 'Allows'}),
+      table(['Kind', 'Target', 'Bound to', 'Scopes', 'Authority'], d.allow.map(a => el('tr', {'data-allow': a.target},
+        el('td', {text: a.kind}), el('td', {class: 'strong', text: a.target}),
+        el('td', {class: 'mono', title: authorityText(a.authority),
+                  text: `${short(a.authority.upstream_id)} r${a.authority.upstream_revision}` +
+                        (a.authority.capability_revision ? ` · ${short(a.authority.capability_revision)}` : '')}),
+        el('td', {text: a.scopes.join(' ') || '—'}),
+        stateCell(a.current ? 'held' : 'stale', a.current ? 'Current' : 'Stale: gives nothing'))), 'None.'),
+      el('h3', {text: 'Denies'}), bullets('denies', d.deny.map(x => x.target), 'None.'),
+      el('h3', {text: 'Device limits'}), bullets('devices', Object.entries(d.devices).map(([ns, ds]) =>
+        `${ns}: ${ds.join(', ') || 'no device'}`), 'None.'),
+      el('h3', {text: 'ContextBridge templates'}), bullets('templates', Object.entries(d.contextbridge).map(([ns, t]) =>
+        `${ns}: scopes ${t.scopes.join(' ') || '—'} · devices ${t.devices.join(', ') || '—'}`), 'None.'),
+      el('h3', {text: 'Assignments'}),
+      table(['Client', 'Approved version', 'Restrictions', 'Assigned by', ''], p.assignments.map(a => {
+        const r = a.restrictions, parts = [];
+        if (r.exclude.length) parts.push(`excludes ${r.exclude.join(', ')}`);
+        if (r.namespaces !== null) parts.push(`only ${r.namespaces.join(', ') || 'no namespace'}`);
+        for (const [ns, ds] of Object.entries(r.devices)) parts.push(`devices on ${ns}: ${ds.join(', ') || 'none'}`);
+        const actions = registry && can(ctx, 'approve') ? [
+          a.behind && active ? el('button', {class: 'btn btn-ghost', text: `Approve v${p.current_version}`,
+            'data-action': 'upgrade', onclick: () => previewChanges(ctx, `Approve ${p.name} v${p.current_version} for ${a.client}`,
+              [{op: 'upgrade', profile: p.name, client: a.client}], `Approved ${p.name} v${p.current_version} for ${a.client}.`)})
+            : null,
+          el('button', {class: 'btn btn-ghost', text: 'Unassign', 'data-action': 'unassign',
+            onclick: () => previewChanges(ctx, `Unassign ${p.name} from ${a.client}`,
+              [{op: 'unassign', profile: p.name, client: a.client}], `Unassigned ${p.name} from ${a.client}.`)}),
+        ] : null;
+        return el('tr', {'data-assignment': a.client},
+          el('td', {class: 'strong', text: a.client}),
+          stateCell(a.behind ? 'needs' : 'held', a.behind ? `v${a.approved_version} · v${p.current_version} awaits approval`
+                                                          : `v${a.approved_version}`),
+          el('td', {class: 'muted', text: parts.join(' · ') || 'none'}),
+          el('td', {text: a.assigned_by || '—'}), el('td', {class: 'actions'}, actions));
+      }), 'Assigned to no one.'),
+      el('h3', {text: 'Versions'}),
+      table(['Version', 'Digest', 'By', 'At'], p.versions.slice().reverse().map(v => el('tr', {},
+        el('td', {text: `v${v.version}`}), el('td', {class: 'mono', title: v.digest, text: short(v.digest, 12)}),
+        el('td', {text: v.created_by || '—'}), el('td', {class: 'mono', text: at(v.created_at)})))));
+    box.id = 'profile-detail';
+    box.dataset.profile = p.name;
+    if (!registry || !active) return box;
+    if (can(ctx, 'approve')) {
+      const target = el('select', {id: 'assign-client', 'aria-label': 'Client'},
+        clients.filter(c => !p.assignments.some(a => a.client === c.id)).map(c => el('option', {value: c.id, text: c.id})));
+      const restrictions = el('textarea', {id: 'assign-restrictions', spellcheck: 'false', 'aria-label': 'Restrictions',
+        placeholder: '{"exclude": ["mcp:docs/delete"], "namespaces": ["docs"], "devices": {"cb": ["laptop"]}}'});
+      box.append(el('h3', {text: 'Assign'}), el('form', {class: 'section', id: 'assign-form', onsubmit: async (event) => {
+        event.preventDefault();
+        const r = jsonOrNull(restrictions.value, 'The restrictions');
+        if (r === null || !target.value) return;
+        await previewChanges(ctx, `Assign ${p.name} to ${target.value}`,
+          [{op: 'assign', profile: p.name, client: target.value, restrictions: r}], `Assigned ${p.name} to ${target.value}.`);
+      }}, el('div', {class: 'inline'}, el('label', {}, 'Client ', target)),
+        el('label', {class: 'muted', for: 'assign-restrictions',
+                     text: 'Restrictions for this client only (optional, JSON): exclude, namespaces, devices'}),
+        restrictions,
+        el('div', {}, el('button', {type: 'submit', class: 'btn btn-primary', text: 'Preview assignment'}))));
+    }
+    if (can(ctx, 'write')) {
+      const area = el('textarea', {id: 'edit-profile', spellcheck: 'false', 'aria-label': 'Definition'});
+      area.value = JSON.stringify(editable(d), null, 2);
+      const read = () => {
+        const body = jsonOrNull(area.value, 'The definition');
+        return body === null ? null : {...body, expected_version: p.current_version};
+      };
+      const copy = el('input', {id: 'duplicate-name', class: 'input', autocomplete: 'off', placeholder: 'new profile name'});
+      box.append(el('h3', {text: 'Edit (a new version)'}),
+        lede('A new version takes away at once from every client that holds the profile; what it adds reaches none ' +
+             'until each is approved for it. Allows must name current authority.'),
+        el('form', {class: 'section', id: 'edit-form', onsubmit: async (event) => {
+          event.preventDefault();
+          const body = read();
+          if (body === null) return;
+          const impact = await change(ctx, 'POST', `${path}/preview`, body);
+          if (!impact || !live(ctx)) return;
+          const lines = Object.entries(impact.principals).flatMap(([client, e]) =>
+            e.restrictions.map(r => `${client}: ${planChange(r)}`));
+          if (!window.confirm(lines.length ? `Saving version ${impact.version} takes away:\n${lines.join('\n')}`
+                                           : `Save version ${impact.version}? It takes nothing away from anyone.`)) return;
+          const data = await change(ctx, 'PUT', path, body, `Saved ${p.name} version ${impact.version}.`);
+          if (data) await render();
+        }}, area, el('div', {}, el('button', {type: 'submit', class: 'btn btn-primary', text: 'Preview and save'}))),
+        el('h3', {text: 'Duplicate'}),
+        el('form', {class: 'inline', id: 'duplicate-form', onsubmit: async (event) => {
+          event.preventDefault();
+          const data = await change(ctx, 'POST', `${path}/duplicate`, {name: copy.value.trim()},
+                                    `Duplicated ${p.name} as ${copy.value.trim()}.`);
+          if (data) {
+            openProfile = data.name;
+            await render();
+          }
+        }}, copy, el('button', {type: 'submit', class: 'btn btn-secondary', text: 'Duplicate'})));
+    }
+    if (can(ctx, 'revoke')) {
+      box.append(el('div', {}, el('button', {class: 'btn btn-secondary', id: 'retire-profile', text: 'Retire profile',
+        onclick: async () => {
+          if (!live(ctx) || !window.confirm(`Retire ${p.name} for good? Its allows stop at once for every client that ` +
+            'holds it; its denies stay until each assignment is removed. It cannot be brought back.')) return;
+          const data = await change(ctx, 'POST', `${path}/retire`, {}, `Retired ${p.name}.`);
+          if (data) await render();
+        }})));
+    }
+    return box;
+  }
+
+  // A client's permissions with their sources, its own restrictions, and mirroring.
+  async function showPermissions(ctx, client, clients) {
+    let result;
+    try {
+      result = await api(ctx.session, 'GET', `/clients/${encodeURIComponent(client)}/permissions`);
+    } catch (_) {
+      return;
+    }
+    if (!live(ctx)) return;
+    if (!result.ok) {
+      notify(failure(result), false);
+      return;
+    }
+    const s = result.data;
+    const allowed = registryMode(ctx) && can(ctx, 'approve');
+    const parts = [
+      el('div', {class: 'kicker', text: 'Holds'}),
+      table(['Kind', 'Target', 'Scopes', 'From'], s.allows.map(a => el('tr', {'data-holds': a.target},
+        el('td', {text: a.kind}), el('td', {class: 'strong', text: a.target}), el('td', {text: a.scopes.join(' ') || '—'}),
+        el('td', {text: a.sources.join(', ')}))), 'Nothing.'),
+      el('div', {class: 'kicker', text: 'Explicit denies (they win)'}),
+      bullets('denies', s.denies.map(d => `${d.target} · from ${d.sources.join(', ')}`), 'None.'),
+      el('div', {class: 'kicker', text: 'Device limits'}),
+      bullets('devices', Object.entries(s.devices).map(([ns, v]) =>
+        `${ns}: ${v.devices.join(', ') || 'no device'} · from ${v.limited_by.join(', ')}`), 'None.'),
+      el('div', {class: 'kicker', text: 'Conflicts'}), bullets('conflicts', s.conflicts.map(conflictText), 'None.'),
+      s.stale.length ? [el('div', {class: 'kicker', text: 'Stale'}), bullets('stale', s.stale.map(staleText), '')] : null,
+      el('div', {class: 'kicker', text: 'What it can call'}), effectiveTable(s.effective),
+      el('p', {class: 'callout', id: 'vault-separate', text: 'Vault access is not shown or limited here. Secrets are ' +
+        'granted, suspended and revoked on the Vault Access page: denying or restricting a client here does not ' +
+        'end its access to secrets.'})];
+    if (allowed) {
+      const own = el('textarea', {id: 'restrictions', spellcheck: 'false', 'aria-label': 'Restrictions'});
+      own.value = JSON.stringify(s.restrictions || {deny: [], devices: {}}, null, 2);
+      parts.push(el('div', {class: 'kicker', text: 'Own restrictions (over everything it holds)'}),
+        el('form', {class: 'section', id: 'restrict-form', onsubmit: async (event) => {
+          event.preventDefault();
+          const r = jsonOrNull(own.value, 'The restrictions');
+          if (r === null) return;
+          await previewChanges(ctx, `Restrictions of ${client}`, [{op: 'restrict', client, restrictions: r}],
+                               `Changed the restrictions of ${client}.`);
+        }}, own, el('div', {}, el('button', {type: 'submit', class: 'btn btn-secondary', text: 'Preview restrictions'}))));
+      const target = el('select', {id: 'mirror-target', 'aria-label': 'Mirror to'},
+        clients.filter(c => c.id !== client).map(c => el('option', {value: c.id, text: c.id})));
+      const namespaces = el('input', {id: 'mirror-namespaces', class: 'input', autocomplete: 'off',
+                                      placeholder: 'namespaces (all if empty)'});
+      const flag = (key, label, checked) => el('label', {class: 'scope'},
+        el('input', {type: 'checkbox', name: 'mirror-option', value: key, checked: checked ? 'checked' : null}), label);
+      parts.push(el('div', {class: 'kicker', text: 'Mirror to another client'}),
+        el('form', {class: 'inline', id: 'mirror-form', onsubmit: async (event) => {
+          event.preventDefault();
+          const on = new Set([...event.target.querySelectorAll('input[name=mirror-option]:checked')].map(i => i.value));
+          const body = {source: client, target: target.value, grants: on.has('grants'), profiles: on.has('profiles'),
+                        restrictions: on.has('restrictions')};
+          if (listOf(namespaces.value).length) body.namespaces = listOf(namespaces.value);
+          const plan = await change(ctx, 'POST', '/mirror/preview', body);
+          if (!plan || !live(ctx)) return;
+          showPlan(ctx, `Mirror ${client} to ${body.target}`, plan, async (review) => {
+            const done = await change(ctx, 'POST', '/mirror', plan.expands ? {...body, review} : body,
+                                      `Mirrored ${client}'s permissions to ${body.target}.`);
+            if (done) await render();
+          });
+        }}, target, namespaces, flag('grants', 'grants', true), flag('profiles', 'profiles', true),
+          flag('restrictions', 'restrictions', false),
+          el('button', {type: 'submit', class: 'btn btn-secondary', text: 'Preview mirror'})),
+        el('p', {class: 'muted', text: 'Mirroring copies permissions only: never credentials, tokens, delegations or ' +
+                                       'identities. The target links its own delegations.'}));
+    }
+    const dialog = el('div', {class: 'backdrop', onclick: (event) => { if (event.target === event.currentTarget) closeDialog(); }},
+      el('div', {class: 'dialog', id: 'permissions-card', role: 'dialog', 'aria-modal': 'true',
+                 'aria-labelledby': 'permissions-title'},
+        el('div', {class: 'kicker', text: 'Permissions and their sources'}),
+        el('div', {class: 'dialog-title', id: 'permissions-title', text: client}),
+        ...parts.flat(),
+        el('div', {class: 'dialog-actions'}, el('button', {class: 'btn btn-secondary', text: 'Close', onclick: closeDialog}))));
+    quiet();
+    clear(document.getElementById('dialog-root')).append(dialog);
   }
 
   VIEW_BUILDERS.admins = async (ctx, content) => {

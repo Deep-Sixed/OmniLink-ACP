@@ -342,7 +342,7 @@ def test_upgrading_a_schema_2_database_keeps_everything_and_starts_in_file_mode(
     path.chmod(0o600)
     store = Store(path)
     try:
-        assert store.schema_version == LATEST == 15
+        assert store.schema_version == LATEST == 16
         assert store.query_one('SELECT token_sha256 FROM principals')['token_sha256'] == hash_token('t' * 40)
         assert store.query_one('SELECT mode FROM config_state')['mode'] == 'file'
         assert store.query('SELECT * FROM admins') == []
@@ -634,3 +634,19 @@ async def test_an_unhandled_error_is_not_cached_either(plane, monkeypatch):
         response = await local.get('/api/v1/health', headers=_auth(tokens['admin']))
     assert response.status_code == 500 and response.headers['cache-control'] == 'no-store'
     assert 'unexpected' not in response.text
+
+
+def test_every_change_action_is_exportable():
+    """Each action a change handler audits (``change.run`` or ``change.authorize``) is in
+    the export's enumeration, so its ``admin.change`` record keeps its action."""
+    import re
+    from pathlib import Path
+    import omnilink.management as management
+    source = Path(management.__file__).read_text()
+    written = set()
+    # The handlers' own calls, and the helpers that pass an action on (the first may span
+    # lines or choose between two actions).
+    for call in re.findall(r'(?:change\.(?:run|authorize)\((?:conn,)?|self\._(?:access|published)\(\s*change,)([^)]*)', source):
+        written |= set(re.findall(r'"([a-z_]+\.[a-z_]+)"', call))
+    assert len(written) >= 20                                            # the pattern still finds them
+    assert written - set(management.ACTIONS) == set()

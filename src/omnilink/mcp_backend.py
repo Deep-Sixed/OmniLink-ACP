@@ -242,11 +242,17 @@ class MCPAdapter(Adapter):
         delegation = await asyncio.to_thread(self.delegations.active, request.principal_id, target.upstream_id)
         if delegation is None or delegation.upstream_revision != target.upstream_revision:
             raise NotSent(ProtocolStatus("mcp", "delegation_unavailable"))
+        # The principal's mission profiles and individual restrictions may limit the
+        # devices it names here further; they never add one the delegation lacks.
+        limit = await asyncio.to_thread(self._device_limit, request.principal_id, target.namespace)
+        devices = tuple(d for d in delegation.devices if limit is None or d in limit)
         no_device = names_no_device(request.arguments, request.input_schema)
         if not no_device:
             device = device_of(request.arguments)
             if device is None or device not in delegation.devices:
                 raise NotSent(ProtocolStatus("mcp", "device_not_delegated"))
+            if device not in devices:
+                raise NotSent(ProtocolStatus("mcp", "device_restricted"))
         allow_private = private_networks(target.flags)
         try:
             token = await self.delegations.access_token(delegation, target.destination, allow_private,
@@ -259,7 +265,14 @@ class MCPAdapter(Adapter):
                                 UpstreamTLS.from_flags(target.flags))
         if self.cleanup_timeout is not None:
             object.__setattr__(transport, "cleanup_timeout", self.cleanup_timeout)
-        return transport, (tuple(delegation.devices) if no_device else None)
+        return transport, (devices if no_device else None)
+
+    def _device_limit(self, principal_id: str, namespace: str) -> frozenset[str] | None:
+        """Read at send, like the delegation: the devices the principal's profiles and
+        restrictions let it name on this namespace, or None if nothing limits them."""
+        from .core.profiles import device_limit
+        with self.delegations.store.snapshot() as conn:
+            return device_limit(conn, principal_id, namespace)
 
     async def _own_credential(self, request: Request) -> Transport:
         """The transport for one call to a principal-mode upstream: the caller's own

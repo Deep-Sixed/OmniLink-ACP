@@ -337,6 +337,31 @@ async def _offline(config_path: Path | None, database: Path, action) -> None:
             store.close()
 
 
+def _delegation_request(registry: Registry, args) -> tuple[list[str], list[str]]:
+    """The devices and scopes a delegation requests: given with ``--device`` and ``--scope``,
+    or else from a mission profile's ContextBridge template (``--profile``, a profile
+    assigned to the principal), or else the defaults (``local``, ``computer:read``). A
+    template only fills in the request; ContextBridge's owner approves the delegation, or
+    not, in ContextBridge's own consent, and nothing is ever copied from another principal."""
+    from .core.profiles import ProfileError, Profiles, device_limit
+    devices, scopes = args.device, args.scope
+    if getattr(args, "profile", None):
+        try:
+            template = Profiles(registry).template(args.principal, args.namespace, args.profile)
+        except ProfileError as exc:
+            raise AdminError(str(exc)) from exc
+        devices = devices or template["devices"] or None
+        scopes = scopes or template["scopes"] or None
+    devices, scopes = devices or ["local"], scopes or ["computer:read"]
+    with registry.store.snapshot() as conn:
+        limit = device_limit(conn, args.principal, args.namespace)
+    outside = sorted(set(devices) - limit) if limit is not None else []
+    if outside:
+        print(f"warning: {args.principal}'s profiles or restrictions do not let it name {', '.join(outside)} on "
+              f"{args.namespace}; calls naming them will be refused", file=sys.stderr)
+    return devices, scopes
+
+
 async def _delegation(database: Path, args) -> None:
     """ContextBridge delegations (4e), offline like every administrator command:
     ``delegate`` links a principal to a ContextBridge upstream through ContextBridge's
@@ -366,8 +391,9 @@ async def _delegation(database: Path, args) -> None:
                     print("Open this address as the ContextBridge owner and approve the request "
                           "(choose the scopes and devices this client may use):", file=sys.stderr)
                     print(url, flush=True)
-                delegation_id = await link(store, registry.audit, upstream, args.principal, args.device or ["local"],
-                                           args.scope or ["computer:read"], show=show, timeout=args.timeout)
+                devices, scopes = _delegation_request(registry, args)
+                delegation_id = await link(store, registry.audit, upstream, args.principal, devices, scopes,
+                                           show=show, timeout=args.timeout)
                 print(f"delegation {delegation_id} is active for {args.principal} on {args.namespace}")
                 return
             current = delegations.active(args.principal, upstream.id)
@@ -607,8 +633,8 @@ async def _hosted_delegation(database: Path, args) -> None:
             raise AdminError(f"no active upstream {args.namespace!r}")
         if not registry.principal_active(args.principal):
             raise AdminError(f"no active principal {args.principal!r}")
-        url, state = await request_link(store, registry.audit, upstream, args.principal, args.device or ["local"],
-                                        args.scope or ["computer:read"], args.via)
+        devices, scopes = _delegation_request(registry, args)
+        url, state = await request_link(store, registry.audit, upstream, args.principal, devices, scopes, args.via)
         print("Open this address as the ContextBridge owner, on any machine, and approve the request "
               "(choose the scopes and devices this client may use):", file=sys.stderr)
         print(url, flush=True)
@@ -728,6 +754,8 @@ def main(argv: list[str] | None = None) -> None:
                                                             "(repeatable; default local)")
     delegate.add_argument("--scope", action="append", help="a ContextBridge scope to request (repeatable; "
                                                            "default computer:read); the owner decides at consent")
+    delegate.add_argument("--profile", help="fill in the devices and scopes not given from this mission profile's "
+                                            "ContextBridge template (a profile assigned to the principal)")
     delegate.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for the approval")
     delegate.add_argument("--via", metavar="ORIGIN",
                           help="OmniLink's public origin (for example https://omnilink.example.com): ContextBridge "

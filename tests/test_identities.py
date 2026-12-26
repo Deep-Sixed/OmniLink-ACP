@@ -224,7 +224,7 @@ def test_upgrading_a_schema_10_database_preserves_every_principal(tmp_path):
     path.chmod(0o600)
     store = Store(path)
     try:
-        assert store.schema_version == LATEST == 15
+        assert store.schema_version == LATEST == 16
         assert store.pre_migration_backup is not None
         assert [tuple(r) for r in store.query("SELECT * FROM principals ORDER BY id")] == [(*r, None) for r in rows]
         assert store.query("SELECT * FROM identity_associations") == []
