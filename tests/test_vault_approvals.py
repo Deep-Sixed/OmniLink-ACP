@@ -6,6 +6,7 @@ holds operations; the owner approves exactly what is shown, and the same operati
 then released once. Every other check still applies at release. No value or MAC is ever
 shown, returned or audited.
 """
+import contextlib
 import json
 import os
 import stat
@@ -14,6 +15,8 @@ import urllib.error
 import pytest
 from test_vault_secrets_api import URL, VALUE, api, server  # noqa: F401  (fixtures)
 
+from omnilink.auth import hash_token, new_token
+from omnilink.core.registry import Registry
 from omnilink.core.store import Store
 from omnilink.vault_approvals import (MAX_PENDING_PER_PRINCIPAL, ApprovalError, Approvals, review_token,
                                       view)
@@ -200,6 +203,36 @@ async def test_expiry_bounds_and_persistence(server, tmp_path):
         assert review_token(row) == view(row)['review']
         key = tmp_path / 'gateway.db.credentials' / 'vault-approvals.key'
         assert stat.S_IMODE(os.stat(key).st_mode) == 0o600
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('waited, released', [(0, True), (2, False)])
+def test_an_approval_that_expires_while_waiting_for_the_write_lock_is_not_released(tmp_path, monkeypatch, waited,
+                                                                                   released):
+    store = Store(tmp_path / 'gateway.db')
+    try:
+        clock = [1_800_000_000.0]
+        registry = Registry(store)
+        registry.add_principal('alice', hash_token(new_token()))
+        approvals = Approvals(store, registry.audit, wall=lambda: clock[0])
+        approvals.hold('alice', 'read', 'secret/qg/api#token', interface='cli', route='private')
+        (entry,) = approvals.pending()
+        approvals.decide(entry['id'], 'approve', entry['review'], admin_id='root')
+        clock[0] += 24 * 3600 - 1                              # one second left when release is called
+        transaction = store.transaction
+
+        @contextlib.contextmanager
+        def slow():
+            with transaction() as conn:
+                clock[0] += waited                             # the lock was held by another writer
+                yield conn
+
+        monkeypatch.setattr(store, 'transaction', slow)
+        assert approvals.release([entry['id']]) is released
+        state = store.query_one('SELECT state FROM vault_held WHERE id = ?', (entry['id'],))['state']
+        assert state == ('released' if released else 'approved')
+        assert approvals.release([entry['id']]) is False       # never a second time
     finally:
         store.close()
 

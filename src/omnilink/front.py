@@ -34,7 +34,8 @@ envelope, ``{"error": {"code": ..., "message": ...}}``, chosen from a fixed tabl
 (``ERROR_CODES``): the code says what happened and whether the request reached the
 upstream, so an agent can recover. The message is OmniLink's own fixed text, except
 that ``UPSTREAM_TOOL_ERROR`` carries the upstream tool's own text, after the
-post-invoke guardrails, as a result would, when there is any (see ``mcp_backend``).
+post-invoke guardrails, where the upstream's settings allow it (by default only an
+upstream given no credential; see ``mcp_backend``).
 Internal reasons are never passed on; they stay in the audit log.
 
 **The listener** (``serve``) answers only requests that name it by a loopback name
@@ -760,11 +761,11 @@ async def serve(gateway: FastMCP, port: int, *, host: str = "127.0.0.1", tls: An
     the MCP session limits (default ``SessionLimits()``)."""
     import uvicorn
     import fastmcp
-    from .listeners import ConnectionGuard
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
     guard = guard if guard is not None else ConnectionGuard.for_process()
     config = uvicorn.Config(http_app(gateway, sessions), host=host, port=port, lifespan="on",
                             timeout_graceful_shutdown=2,
                             log_level=fastmcp.settings.log_level.lower(), **guard.options(uvicorn_tls(tls)))
     _log.info("Serving MCP on http%s://%s:%d/mcp", "s" if tls else "", host, port)
-    await uvicorn.Server(config).serve()
+    await serve_listener(config, guard)

@@ -840,7 +840,8 @@ REQUIRED = {
 # The names in REQUIRED cannot show that such a migration ran. Development branches used
 # schemas 12 (mission profiles) and 13 (Vault) for other migrations: a database made by
 # one of them says 12 or 13 but lacks the column.
-MIGRATED_COLUMNS = ((12, "principal_credentials", "secret_ref"), (13, "principals", "display_name"))
+MIGRATED_COLUMNS = ((12, "principal_credentials", "secret_ref"), (13, "principals", "display_name"),
+                    (15, "vault_identities", "backend_name"))
 # Security-critical objects whose definitions must match the migrations exactly: a
 # same-named but altered trigger (for example one made a no-op) or a non-unique
 # index is refused.

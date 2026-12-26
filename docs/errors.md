@@ -12,14 +12,15 @@ error. Its text is a JSON envelope:
   and, where OmniLink knows, whether the request left the gateway.
 - **`message`** is OmniLink's own fixed text for that code, with one exception:
   `UPSTREAM_TOOL_ERROR` carries the upstream tool's own text, after the guardrails, when
-  there is any to show. Internal reasons are never passed on. They stay in the audit log.
+  there is any and the upstream's settings allow it: by default, only an upstream given no
+  credential (`error_text` in the README). Internal reasons are never passed on. They stay in the audit log.
 - Existing messages are kept, so a client that matched on the old text
   (`Tool is not permitted`, `Gateway is busy; retry later`, `Upstream returned a tool error`,
   `Upstream invocation failed`) still finds it.
 
 The table is `ERROR_CODES` in `src/omnilink/front.py`. Every MCP tool error OmniLink
 raises comes from it, including errors from the `search` profile's `omnilink_search`
-and `omnilink_call`. The A2A facade tools keep their own errors, and a
+and `omnilink_call`. The A2A facade and vault tools keep their own plain errors, and a
 name called directly that is no tool gets the MCP library's plain `Unknown tool: …`.
 
 ## Codes

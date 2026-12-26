@@ -230,9 +230,10 @@ class Approvals:
         unexpired. Two concurrent releases of one entry: one wins."""
         if not entries:
             return True
-        stamp = _iso(self._now())
         try:
             with self.store.transaction() as conn:
+                # Read once the write lock is held: waiting for it can cross the expiry.
+                stamp = _iso(self._now())
                 for entry in entries:
                     done = conn.execute("UPDATE vault_held SET state = 'released', updated_at = ? WHERE id = ?"
                                         " AND state = 'approved' AND expires_at > ?", (stamp, entry, stamp))
