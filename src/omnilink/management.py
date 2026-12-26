@@ -388,7 +388,10 @@ def _int(value: Any) -> bool:
 
 # ``tls`` (5c-2): the upstream's TLS policy (CA file, client certificate, minimum version).
 # ``error_text``: whether an MCP upstream's own tool error text may reach callers.
-UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allow_private", "tls", "error_text"},
+UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allow_private", "tls", "error_text",
+                            # Per-principal credentials (principal_credentials): each principal's own,
+                            # and the operator's pinned catalogue for discovery.
+                            "credential_mode", "catalogue"},
                    # sandbox (5c-3a): the stdio upstream's sandbox allowances, or false.
                    "stdio": {"namespace", "transport", "command", "args", "env", "pass_env", "cwd", "sandbox",
                              "error_text"},
@@ -405,7 +408,7 @@ UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allo
                    "contextbridge": {"namespace", "transport", "url", "resource", "catalogue", "allow_private",
                                      "tls", "error_text"}}
 _UPSTREAM_STRINGS = ("namespace", "url", "command", "cwd", "card_url", "base_url", "openapi_url", "openapi_file",
-                     "descriptor_set", "resource", "catalogue")
+                     "descriptor_set", "resource", "catalogue", "credential_mode")
 
 
 def _expected(body: dict) -> tuple[str, int] | None:
@@ -1429,6 +1432,10 @@ class Management:
                 # A changed destination, credential reference or flag shows as a new
                 # revision; nothing derived from those values is returned.
                 "has_credential": r["credential_ref"] is not None,
+                # Whose credential an http upstream's calls carry: its own (shared), or
+                # each calling principal's own (principal).
+                "credential_mode": (destination.get("credential_mode", "shared")
+                                    if destination.get("transport") == "http" else None),
                 # The approved private addresses and networks (5c-3a).
                 "allow_private": [str(n) for n in private_networks(flags)],
                 # A stdio upstream outside the sandbox (5c-3a: the operator's sandbox: false).
