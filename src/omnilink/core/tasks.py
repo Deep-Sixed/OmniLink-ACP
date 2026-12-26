@@ -765,8 +765,10 @@ class TaskLedger:
 
     async def _enforce(self) -> list[str]:
         affected = []
-        rows = self.store.query(
-            "SELECT * FROM tasks WHERE state IN ('submitted', 'working', 'input_required', 'uncertain')")
+        # Off the event loop: a periodic sweep must not wait for another thread's
+        # transaction (the store's lock) on the loop thread.
+        rows = await asyncio.to_thread(
+            self.store.query, "SELECT * FROM tasks WHERE state IN ('submitted', 'working', 'input_required', 'uncertain')")
         for row in rows:
             if await self.d.still_authorized(row["owner_principal_id"], row["capability_id"], _binding(row)):
                 continue

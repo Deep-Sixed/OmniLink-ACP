@@ -436,7 +436,7 @@ class Runtime:
         """One revocation sweep; never two at once."""
         async with self._sweep_lock:
             self.sweeps += 1
-            revision = self.registry.policy_revision()
+            revision = await asyncio.to_thread(self.registry.policy_revision)     # off the loop, as below
             try:
                 affected = await self.ledger.enforce_revocations()
             except asyncio.CancelledError:
@@ -479,7 +479,9 @@ class Runtime:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self.ledger.purge)
             with contextlib.suppress(Exception):
-                if self.registry.policy_revision() != self._revision or \
-                        loop.time() - last_sweep >= self.intervals.sweep:
+                # Read off the event loop: the store's lock is held for a whole
+                # transaction, and a change's transaction must never stall the loop.
+                revision = await asyncio.to_thread(self.registry.policy_revision)
+                if revision != self._revision or loop.time() - last_sweep >= self.intervals.sweep:
                     last_sweep = loop.time()
                     await self.sweep()
