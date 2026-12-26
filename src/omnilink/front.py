@@ -679,11 +679,11 @@ async def serve(gateway: FastMCP, port: int, *, host: str = "127.0.0.1", tls: An
     the MCP session limits (default ``SessionLimits()``)."""
     import uvicorn
     import fastmcp
-    from .listeners import ConnectionGuard
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
     guard = guard if guard is not None else ConnectionGuard.for_process()
     config = uvicorn.Config(http_app(gateway, sessions), host=host, port=port, lifespan="on",
                             timeout_graceful_shutdown=2,
                             log_level=fastmcp.settings.log_level.lower(), **guard.options(uvicorn_tls(tls)))
     _log.info("Serving MCP on http%s://%s:%d/mcp", "s" if tls else "", host, port)
-    await uvicorn.Server(config).serve()
+    await serve_listener(config, guard)

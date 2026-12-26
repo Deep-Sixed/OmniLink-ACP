@@ -346,14 +346,18 @@ def main() -> None:
             if secrets_socket is not None:
                 from .secrets_api import serve as serve_secrets
                 planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls, guard=guard)))
+            stopping = asyncio.create_task(guard.stopping.wait())
             try:
-                done, _ = await asyncio.wait(planes, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait([*planes, stopping], return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()          # a listener that failed stops the gateway
             finally:
-                for task in planes:
+                # On a signal too, so that no listener takes calls while another is still stopping.
+                for task in [*planes, stopping]:
                     task.cancel()
-                await asyncio.gather(*planes, return_exceptions=True)
+                # With the listeners, not after them: they end their sessions, and a call in one
+                # would be recorded as cancelled by its caller.
+                await asyncio.gather(runtime.stop_calls(), *planes, return_exceptions=True)
 
     try:
         asyncio.run(serve())

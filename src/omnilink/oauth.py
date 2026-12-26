@@ -858,7 +858,7 @@ async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls:
     """Serve the OAuth listener; ``tls`` is the listeners' TLS 1.3 context (5c-2), and
     ``settings.tls`` must say the same, so every URL it issues is https. ``guard`` is
     the process's connection admission (``listeners.ConnectionGuard``)."""
-    from .listeners import ConnectionGuard
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
     if bool(tls) != settings.tls:
         raise ValueError("the OAuth settings and the listener disagree about TLS")
@@ -869,15 +869,7 @@ async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls:
     guard = guard if guard is not None else ConnectionGuard.for_process()
     config = uvicorn.Config(wrapped, host=LOOPBACK, log_level="warning", lifespan="on", access_log=False,
                             **guard.options(uvicorn_tls(tls)))
-    server = uvicorn.Server(config)
-    running = asyncio.create_task(server.serve(sockets=[sock]))
     try:
-        await asyncio.shield(running)
-    except asyncio.CancelledError:
-        # Shut down through the server (its lifespan closes the MCP sessions) rather
-        # than cancelling it mid-lifespan.
-        server.should_exit = True
-        await asyncio.wait({running}, timeout=10)
-        raise
+        await serve_listener(config, guard, [sock])
     finally:
         sock.close()

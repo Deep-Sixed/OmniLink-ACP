@@ -241,6 +241,11 @@ class Runtime:
         self._tasks = [asyncio.create_task(self._watch_configuration(), name="omnilink-config"),
                        asyncio.create_task(self._watch_revocations(), name="omnilink-revocations")]
 
+    async def stop_calls(self) -> None:
+        """Send nothing more; cancel the calls in flight and record their outcomes."""
+        if self.dispatcher is not None:
+            await self.dispatcher.stop(STOP_CALLS)
+
     async def stop(self) -> None:
         """Calls in flight are cancelled and their outcomes recorded (bounded by
         ``STOP_CALLS``); watchers are cancelled; jobs (changes, migrations) are never cancelled but
@@ -248,8 +253,7 @@ class Runtime:
         is released before its holder's commit; then requested sweeps (started by
         those jobs too) are cancelled; then the store closes."""
         self._stopping = True
-        if self.dispatcher is not None:
-            await self.dispatcher.stop(STOP_CALLS)
+        await self.stop_calls()
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
