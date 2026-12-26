@@ -29,10 +29,13 @@ contain ``_``, so the mapping is injective; it is still checked, and a collision
 hides every tool (fail closed). A capability whose name MCP clients cannot carry
 is not exposed; the runtime refuses to start if any exists, as Phase 2b did.
 
-**Errors.** OmniLink's own errors are the same small set Phase 2b used, and their
-reasons stay in the audit log. An MCP tool error carries the upstream tool's own
-text, after the post-invoke guardrails, as a result would, or ``Upstream returned a
-tool error`` when there is no text to show (see ``mcp_backend``).
+**Errors.** A refused or failed call is an MCP tool error whose text is a JSON
+envelope, ``{"error": {"code": ..., "message": ...}}``, chosen from a fixed table
+(``ERROR_CODES``): the code says what happened and whether the request reached the
+upstream, so an agent can recover. The message is OmniLink's own fixed text, except
+that ``UPSTREAM_TOOL_ERROR`` carries the upstream tool's own text, after the
+post-invoke guardrails, as a result would, when there is any (see ``mcp_backend``).
+Internal reasons are never passed on; they stay in the audit log.
 
 **The listener** (``serve``) answers only requests that name it by a loopback name
 (``127.0.0.1``, ``localhost`` or ``::1``, any port) and, from a browser, only pages
@@ -76,11 +79,99 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 NOT_READY = "Gateway configuration is not available"
 NOT_PERMITTED = "Tool is not permitted"
-BUSY = "Gateway is busy; retry later"          # admission refused the call
+BUSY = "Gateway is busy; retry later. Nothing was sent"          # admission refused the call
 TOOL_ERROR = "Upstream returned a tool error"
 HTTP_ERROR = "Upstream returned HTTP {}"
 GRPC_ERROR = "Upstream returned gRPC status {}"
 FAILED = "Upstream invocation failed"
+
+# The error codes a caller can see (docs/errors.md), each with OmniLink's own fixed message. The
+# code is stable; the message is for people. UPSTREAM_TOOL_ERROR shows the tool's own text
+# when there is any. "Nothing was sent" is said only where the dispatcher guarantees that the
+# request never left OmniLink.
+ERROR_CODES: dict[str, str] = {
+    "GATEWAY_NOT_READY": NOT_READY,
+    "TOOL_NOT_PERMITTED": NOT_PERMITTED,
+    "INVALID_ARGUMENTS": "The arguments do not match the tool's input schema; nothing was sent",
+    "GATEWAY_BUSY": BUSY,
+    "DEVICE_NOT_AVAILABLE": "The requested device does not exist or is not available to this client; "
+                            "nothing was sent",
+    "DELEGATION_UNAVAILABLE": "This client has no usable delegation for the upstream; nothing was sent",
+    "CREDENTIAL_UNAVAILABLE": "This client has no usable credential for the upstream; nothing was sent",
+    "UPSTREAM_UNAVAILABLE": "The upstream could not be reached; nothing was sent",
+    "DEADLINE_EXCEEDED": "The call's deadline passed before it was sent; nothing was sent",
+    "NOT_SENT": "The call was not sent to the upstream",
+    "UPSTREAM_TOOL_ERROR": TOOL_ERROR,
+    "UPSTREAM_ERROR_WITHHELD": "Upstream returned an error that a guardrail withheld",
+    "UPSTREAM_HTTP_ERROR": HTTP_ERROR,
+    "UPSTREAM_GRPC_ERROR": GRPC_ERROR,
+    "RESULT_INVALID": "The upstream's result was not accepted",
+    "RESULT_TOO_LARGE": "The upstream's result is too large",
+    "RESULT_WITHHELD": "The upstream's result was withheld by a guardrail",
+    "OUTCOME_UNKNOWN": "The call may have reached the upstream and its outcome is unknown; "
+                       "check before retrying",
+    "UPSTREAM_INVOCATION_FAILED": FAILED,
+}
+
+# A dispatcher status (protocol, code) to the caller's code. Anything else is
+# UPSTREAM_INVOCATION_FAILED.
+_STATUS_CODES = {
+    ("mcp", "tool_error"): "UPSTREAM_TOOL_ERROR",
+    ("mcp", "device_not_delegated"): "DEVICE_NOT_AVAILABLE",
+    ("mcp", "delegation_unavailable"): "DELEGATION_UNAVAILABLE",
+    ("mcp", "credential_unavailable"): "CREDENTIAL_UNAVAILABLE",
+    ("mcp", "upstream_unavailable"): "UPSTREAM_UNAVAILABLE",
+    ("mcp", "unrecognized_device_listing"): "RESULT_INVALID",
+    ("omnilink", "deadline_exceeded"): "DEADLINE_EXCEEDED",
+    ("omnilink", "not_sent"): "NOT_SENT",
+    ("omnilink", "error_withheld"): "UPSTREAM_ERROR_WITHHELD",
+    ("omnilink", "output_invalid"): "RESULT_INVALID",
+    ("omnilink", "result_too_large"): "RESULT_TOO_LARGE",
+    ("omnilink", "result_withheld"): "RESULT_WITHHELD",
+}
+
+# The dispatcher's refusals a caller may tell apart; every other refusal is
+# TOOL_NOT_PERMITTED. Input is validated only after authorization, so an invalid
+# argument never reveals a tool the caller may not call.
+_DENIED_CODES = {
+    "arguments do not match the capability schema": "INVALID_ARGUMENTS",
+}
+
+
+def tool_error(code: str, *args: object) -> ToolError:
+    """An MCP tool error carrying ``code`` and its fixed message (formatted with
+    ``args``, which are OmniLink's own: an HTTP or gRPC status code)."""
+    return _envelope(code, ERROR_CODES[code].format(*args) if args else ERROR_CODES[code])
+
+
+def _envelope(code: str, message: str) -> ToolError:
+    return ToolError(json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False))
+
+
+def denied_error(exc: Denied) -> ToolError:
+    if exc.busy:
+        return tool_error("GATEWAY_BUSY")
+    return tool_error(_DENIED_CODES.get(exc.reason, "TOOL_NOT_PERMITTED"))
+
+
+def failure_error(result) -> ToolError:
+    """The caller's error for a call that did not complete."""
+    if result.status == Status.UNCERTAIN:
+        return tool_error("OUTCOME_UNKNOWN")
+    error = result.error
+    if result.status == Status.FAILED and error is not None:
+        if error.protocol == "rest" and error.code.isdigit():
+            return tool_error("UPSTREAM_HTTP_ERROR", error.code)
+        if error.protocol == "grpc" and error.code.isupper() and error.code.replace("_", "").isalpha():
+            return tool_error("UPSTREAM_GRPC_ERROR", error.code)
+        code = _STATUS_CODES.get((error.protocol, error.code))
+        if code == "UPSTREAM_TOOL_ERROR" and error.message:
+            return _envelope(code, error.message)       # the tool's own text, already past the guardrails
+        if code is not None:
+            return tool_error(code)
+        if result.reason == "not_sent":
+            return tool_error("NOT_SENT")
+    return tool_error("UPSTREAM_INVOCATION_FAILED")
 
 
 def _caller() -> tuple[str, dict] | None:
@@ -176,10 +267,10 @@ class CoreTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         runtime = self._runtime
         if not runtime.state.ready:
-            raise ToolError(NOT_READY)
+            raise tool_error("GATEWAY_NOT_READY")
         caller = _caller()
         if caller is None:
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         principal, claims = caller
         state = runtime.state
 
@@ -195,11 +286,11 @@ class CoreTool(Tool):
         try:
             result = await dispatcher.call(principal, self._capability, arguments, check=at_send)
         except Denied as exc:
-            raise ToolError(BUSY if exc.busy else NOT_PERMITTED) from exc
+            raise denied_error(exc) from exc
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            raise ToolError(FAILED) from exc
+            raise tool_error("UPSTREAM_INVOCATION_FAILED") from exc
         if self._capability.startswith("rest:"):
             return _rest_result(result)
         if self._capability.startswith("grpc:"):
@@ -209,13 +300,9 @@ class CoreTool(Tool):
             try:
                 content = _CONTENT.validate_python(value.get("content", []))
             except ValueError as exc:
-                raise ToolError(FAILED) from exc
+                raise tool_error("RESULT_INVALID") from exc
             return ToolResult(content=content, structured_content=value.get("structuredContent"))
-        if result.status == Status.FAILED and result.error is not None and result.error.protocol == "mcp" \
-                and result.error.code == "tool_error":
-            # The upstream tool's own text, after the guardrails; the fixed text if it had none.
-            raise ToolError(result.error.message or TOOL_ERROR)
-        raise ToolError(FAILED)
+        raise failure_error(result)
 
 
 def _rest_result(result) -> ToolResult:
@@ -233,10 +320,7 @@ def _rest_result(result) -> ToolResult:
         else:
             text = f"HTTP {value.get('status')} with no body"
         return ToolResult(content=[TextContent(type="text", text=text)], structured_content=value)
-    if result.status == Status.FAILED and result.error is not None and result.error.protocol == "rest" \
-            and result.error.code.isdigit():
-        raise ToolError(HTTP_ERROR.format(result.error.code))
-    raise ToolError(FAILED)
+    raise failure_error(result)
 
 
 def _grpc_result(result) -> ToolResult:
@@ -248,10 +332,7 @@ def _grpc_result(result) -> ToolResult:
         return ToolResult(content=[TextContent(type="text", text=json.dumps(value.get("message", {}),
                                                                          ensure_ascii=False))],
                           structured_content=value)
-    if result.status == Status.FAILED and result.error is not None and result.error.protocol == "grpc" \
-            and result.error.code.isupper():
-        raise ToolError(GRPC_ERROR.format(result.error.code))
-    raise ToolError(FAILED)
+    raise failure_error(result)
 
 
 SEARCH_TOOL = "omnilink_search"
@@ -267,11 +348,11 @@ class SearchTool(Tool):
         from .optimize import MAX_RESULTS, compact_description, compact_schema, search
         listing = await self._provider._granted()
         if listing is None:
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         query = arguments.get("query", "")
         limit = arguments.get("limit", 10)
         if not isinstance(query, str) or isinstance(limit, bool) or not isinstance(limit, int):
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         limit = max(1, min(limit, MAX_RESULTS))
         entries = {name: c for name, c in listing}
         found = search([(name, c.description or "") for name, c in listing], query[:256], limit)
@@ -291,14 +372,14 @@ class CallTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         name, inner = arguments.get("name"), arguments.get("arguments", {})
         if not isinstance(name, str) or not isinstance(inner, dict):
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         try:
             _, names = await self._provider._names()
         except ExposureError as exc:
-            raise ToolError(NOT_PERMITTED) from exc
+            raise tool_error("TOOL_NOT_PERMITTED") from exc
         capability = names.get(name)
         if capability is None:
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         return await self._provider._tool(capability, name).run(inner)
 
 

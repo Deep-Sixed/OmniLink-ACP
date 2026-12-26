@@ -2,6 +2,7 @@
 client the gateway is busy and to retry, rather than that it is not permitted."""
 import asyncio
 import contextlib
+import json
 
 import grpc
 import pytest
@@ -34,8 +35,9 @@ async def test_mcp_says_busy_when_the_principal_is_at_its_limit(tmp_path):
                 await until(lambda: marker.with_suffix('.started').exists())
                 async with client(url, setup.alice) as second:
                     result = await second.call_tool('mock__echo', {'value': 'x'}, raise_on_error=False)
-                    assert result.is_error and result.content[0].text == BUSY
-                    assert result.content[0].text != NOT_PERMITTED
+                    assert result.is_error and json.loads(result.content[0].text) == {
+                        'error': {'code': 'GATEWAY_BUSY', 'message': BUSY}}
+                    assert NOT_PERMITTED not in result.content[0].text
                 slow.cancel()
                 with contextlib.suppress(BaseException):
                     await slow

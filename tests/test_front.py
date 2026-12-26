@@ -18,7 +18,8 @@ from fastmcp.exceptions import ToolError
 from omnilink import admin
 from omnilink.auth import hash_token, new_token
 from omnilink.config_sync import SyncReport, SyncState, sync_file
-from omnilink.core.adapter import Limits
+from omnilink.core.adapter import Limits, ProtocolStatus, Result, Status
+from omnilink.core.dispatch import CAPACITY, Denied
 from omnilink.core.store import StoreError
 from omnilink.front import build_front
 from omnilink.mcp_backend import MCPAdapter
@@ -117,7 +118,7 @@ async def test_calls_go_through_the_core(running):
         assert result.content[0].text == 'through the core'
         structured = await c.call_tool('mock__environment', {})
         assert 'names' in structured.structured_content
-        with pytest.raises(ToolError, match="^Error calling tool 'fail': mock failure$"):    # the upstream's text
+        with pytest.raises(ToolError, match='"message": "Error calling tool \'fail\': mock failure"}}$'):    # the upstream's text
             await c.call_tool('mock__fail', {})
     assert runtime.registry.audit.events('invoke.authorize')          # the core's audited decision
     async with client(url, setup.bob) as c:
@@ -134,7 +135,8 @@ async def test_calls_go_through_the_core(running):
 
 async def test_arguments_are_validated_by_the_core(running):
     setup, _, url = running
-    with pytest.raises(ToolError, match='not permitted'):
+    # An authorized caller is told its arguments are invalid (and that nothing was sent).
+    with pytest.raises(ToolError, match='INVALID_ARGUMENTS'):
         await _call(url, setup.alice, args={'value': 7})
 
 
@@ -755,3 +757,59 @@ async def test_approval_is_refused_against_a_stale_catalogue(running, monkeypatc
     with pytest.raises(admin.AdminError, match='not fresh'):
         admin.approve(runtime.registry, cfg, 'alice', 'mcp:mock/echo', entry.review, frozenset({'mock'}))
     assert admin.approve(runtime.registry, cfg, 'alice', 'mcp:mock/echo', entry.review, frozenset())
+
+
+# -- coded errors (docs/errors.md) --------------------------------------------------------------------------------
+
+def _error(exc) -> dict:
+    return json.loads(str(exc))['error']
+
+
+async def test_errors_carry_a_stable_code_and_message(running):
+    setup, runtime, url = running
+    async with client(url, setup.alice) as c:
+        with pytest.raises(ToolError) as caught:
+            await c.call_tool('mock__fail', {})
+        assert _error(caught.value) == {'code': 'UPSTREAM_TOOL_ERROR',
+                                        'message': "Error calling tool 'fail': mock failure"}   # the upstream's text
+        with pytest.raises(ToolError) as caught:
+            await c.call_tool('mock__echo', {'value': 1})                    # authorized, but invalid input
+        assert _error(caught.value)['code'] == 'INVALID_ARGUMENTS'
+    async with client(url, setup.bob) as c:
+        for args in ({'value': 'x'}, {'value': 1}):                       # hidden: invalid input reveals nothing
+            with pytest.raises(ToolError) as caught:
+                await c.call_tool('mock__echo', args)
+            assert _error(caught.value) == {'code': 'TOOL_NOT_PERMITTED', 'message': 'Tool is not permitted'}
+
+
+def test_only_a_tool_errors_own_text_is_shown_and_the_fixed_text_stands_in_for_none():
+    from omnilink.front import denied_error, failure_error
+    for text, shown in (('no such "file"\nhere', 'no such "file"\nhere'), ('', 'Upstream returned a tool error')):
+        error = _error(failure_error(Result(Status.FAILED, None, ProtocolStatus('mcp', 'tool_error', text))))
+        assert error == {'code': 'UPSTREAM_TOOL_ERROR', 'message': shown}
+    assert _error(denied_error(Denied(CAPACITY))) == {
+        'code': 'GATEWAY_BUSY', 'message': 'Gateway is busy; retry later. Nothing was sent'}
+    assert _error(denied_error(Denied('an internal reason')))['code'] == 'TOOL_NOT_PERMITTED'
+
+
+@pytest.mark.parametrize('result, code', [
+    (Result(Status.UNCERTAIN, reason='deadline exceeded; cancellation unconfirmed'), 'OUTCOME_UNKNOWN'),
+    (Result(Status.FAILED, None, ProtocolStatus('mcp', 'device_not_delegated'), 'not_sent'), 'DEVICE_NOT_AVAILABLE'),
+    (Result(Status.FAILED, None, ProtocolStatus('mcp', 'upstream_unavailable'), 'not_sent'), 'UPSTREAM_UNAVAILABLE'),
+    (Result(Status.FAILED, None, ProtocolStatus('mcp', 'connect_refused'), 'not_sent'), 'NOT_SENT'),
+    (Result(Status.FAILED, None, ProtocolStatus('omnilink', 'result_withheld')), 'RESULT_WITHHELD'),
+    (Result(Status.FAILED, None, ProtocolStatus('mcp', 'something_new', 'token=SECRET')),
+     'UPSTREAM_INVOCATION_FAILED'),
+])
+def test_failures_map_to_a_fixed_table_and_never_echo_upstream_text(result, code):
+    from omnilink.front import ERROR_CODES, failure_error
+    error = _error(failure_error(result))
+    assert error == {'code': code, 'message': ERROR_CODES[code]}
+
+
+def test_http_and_grpc_statuses_are_named_by_code_only():
+    from omnilink.front import failure_error
+    http = _error(failure_error(Result(Status.FAILED, None, ProtocolStatus('rest', '404', 'secret body'))))
+    assert http == {'code': 'UPSTREAM_HTTP_ERROR', 'message': 'Upstream returned HTTP 404'}
+    grpc = _error(failure_error(Result(Status.FAILED, None, ProtocolStatus('grpc', 'NOT_FOUND', 'secret'))))
+    assert grpc == {'code': 'UPSTREAM_GRPC_ERROR', 'message': 'Upstream returned gRPC status NOT_FOUND'}
