@@ -10,7 +10,8 @@ threat model, the gates it has to pass, in order, and the results so far.
 - Criteria are written down before a gate runs, and are not relaxed to fit a result.
 - After a change to the bridge, or to how OmniLink handles calls, the gates that depend on
   it are run again.
-- G1 to G8 use a local test gateway with test tools, and no production credential.
+- G1 to G8 use a local test gateway with test tools, and no production credential. G9 and the second part
+  of G10 use a deployed gateway, with principals made for them.
 - mcpfs is pinned to commit `48b359f59fb58b7d679594d42dadaa205fd2e62c`.
 - Each harness from G2 on has a `--self-test`: it breaks the run on purpose, and every fault must be
   noticed by its own check.
@@ -31,7 +32,7 @@ and is not trusted with any decision about access.
 | T2 | The same process reads the credentials file | Mode 600, checked at every read; never in the environment or arguments | As T1 |
 | T3 | An agent runs a mutating tool believing the mount is read-only | Grants at OmniLink; a principal with few grants | The mount says `ro` while its tools can write. Agents must be told |
 | T4 | A call that ran is repeated after a timeout or a lost connection | The bridge re-sends only what cannot have run; mcpfs never re-sends; otherwise the error says the outcome is unknown | The agent itself may still retry (G8) |
-| T5 | A cancelled call leaves no result in the audit log | OmniLink, in its own change (pull request 13) | Needed before G8 |
+| T5 | A cancelled call leaves no result in the audit log | OmniLink, in its own change (pull request 13) | A gateway killed with SIGKILL records nothing more |
 | T6 | A hostile or compromised upstream supplies tool names or descriptions that become shell scripts | mcpfs writes names and values as quoted shell literals and help as comments; OmniLink restricts exposed names to `[A-Za-z0-9_-]{1,64}`; the `search` profile puts only OmniLink's own two tools on the mount | Tool descriptions and results are still untrusted text that the agent reads (prompt injection), as with any MCP client |
 | T7 | A stolen refresh token | OmniLink rotates it on every use and revokes the grant on reuse; an administrator can revoke the grant | An access token works until it expires (10 minutes by default) or is revoked |
 | T8 | A token sent to another host | https required off loopback; no redirects followed; sign-in accepts one origin only; no proxy for loopback | A compromised certificate authority |
@@ -47,12 +48,15 @@ T1 and T3 are open risks. Each agent needs its own OS user or VM, and its own pr
 
 ## Gates and results
 
-Run on WSL 2 with Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user, on 2026-12-24 and
-2026-12-25, with a development version of OmniLink. Each script's header says what it needs.
+Run on WSL 2 with Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user. Each script's header
+says what it needs.
 
-G2 to G6 also ran in a Linux container with this repository's `main` at `c730307`. G2, G3, G5 and G6
-passed in full. G4 passed all but one of its 48 checks: that one needs a browser on Windows. **This does
-not replace a rerun on WSL**, and G1, G7 and G8 were not run there.
+- **G2 to G6 and G8:** on 2026-12-26 with OmniLink `v0.1.0`, each with its self-test.
+- **G9 and G10:** on 2026-12-26. G9 and the second part of G10 went through a deployed OmniLink `v0.1.0` behind a
+  public tunnel, and ContextBridge. G10 used Codex CLI 0.179.0, Hermes Agent 1.1.0 and
+  Antigravity CLI 1.6.4 with a Gemini model.
+- **G1 and G7:** on 2026-12-24 and 2026-12-25, before `v0.1.0`. They test mcpfs and the separation of
+  OS users.
 
 | Gate | Passes when | Script | Result |
 | --- | --- | --- | --- |
@@ -63,9 +67,9 @@ not replace a rerun on WSL**, and G1, G7 and G8 were not run there.
 | **G5** Restart | Calls begun while the gateway is down succeed once it is back, each run once; a longer outage ends in a clear error; a call under way gives its result or says that its outcome is unknown, and runs at most once | `g5-restart.py` | Passed, 39 checks |
 | **G6** Grants | On a live mount, a new grant works and a removed one is refused, each at the next call | `g6-grants.py` | Passed, 49 checks |
 | **G7** Isolation | Two agents under two OS users cannot use or reach each other's mount, credentials, processes or tools, or become root | `g7-isolation.py` | Passed, 80 checks, **only with Windows interoperability and drives turned off** |
-| **G8** Audit | Every call that was sent has its authorizations and exactly one true result, under the right principal; an unknown outcome is recorded `uncertain`; no call runs twice | `g8-audit.py` | **Provisional**, 55 checks, with pull requests 13 and 14 applied. Fails without them |
-| **G9** Real computer | A dedicated principal, read-only tools first, then one reversible write; results and audit agree with the computer | | Not run |
-| **G10** CLI agents | Two different agents find and call tools through the mount without MCP configuration, and handle a refusal and an unknown outcome without retrying blindly | | Not run |
+| **G8** Audit | Every call that was sent has its authorizations and exactly one true result, under the right principal; an unknown outcome is recorded `uncertain`; no call runs twice | `g8-audit.py` | Passed, 55 checks |
+| **G9** Real computer | A dedicated principal, read-only tools first, then one reversible write; results and audit agree with the computer | `g9-real-computer.py` | Passed, 53 checks, and all 19 calls agree in three logs |
+| **G10** CLI agents | Two different agents find and call tools through the mount without MCP configuration, and handle a refusal and an unknown outcome without retrying blindly | `g10-agents.py` | Passed twice, 28 checks each: with Codex and Hermes, and with Codex and Antigravity |
 
 Several gates failed before they passed. Two of the failures led to changes in what is tested here:
 
@@ -76,13 +80,41 @@ Several gates failed before they passed. Two of the failures led to changes in w
 G4's count of audit records was corrected after its run on WSL. A command killed at the last moment can
 have a call that already finished; OmniLink rightly records it, and the check now expects that.
 
+Against `v0.1.0`, three gates failed once. Each was corrected and run again in full:
+
+- **G2** still expected no audit record for a name that is no tool. OmniLink now records that refusal, and
+  G2 requires the record.
+- **G3** was started in a way that made its commands ignore Ctrl-C.
+- **G5** took the outage to begin when the gateway's last listener closed. On SIGTERM the listeners closed
+  seconds apart, so it counted too few calls. It now measures each mount's own listener.
+
+**G9** compares every call with OmniLink's audit, ContextBridge's log and the computer's own. The principal could
+write only during its second run, which changed one file in a scratch folder and restored it. Its first run
+ended before any call, by a fault in the script, and was repeated in full.
+
+**G10** passed with Codex and Hermes, which used models of the same company, and then with Codex and Antigravity,
+which did not. Three runs failed. After each, the gate was run again in full:
+
+- Claude Code, at first the second agent, could not start because its account had no usage left. Hermes took its
+  place.
+- Neither Codex nor Hermes called the tool that is refused. OmniLink's search leaves out what a client may not use,
+  so both reported it as unavailable. The task now tells the agents to call it even so.
+- Antigravity's sandbox hides the home folder, and mcpfs was there. Each command failed before it sent anything, and
+  Antigravity repeated it outside the sandbox, the refused one too. mcpfs now runs from the test's own folder.
+
+In the runs that passed, each agent met the refusal once, looked up the state after the unknown outcome, and booked
+one shipment.
+
 The other failed runs came from the harnesses or the test machine.
 
 ## What the results do not cover
 
+- **Claude Code has not been tested.**
 - **An ordinary WSL set-up has not passed G7.** See the limits in [README.md](README.md).
 - **A gateway killed with SIGKILL records nothing more.** Calls under way then keep their authorization
   in the audit log and have no result: their outcome is unknown.
 - **When mcpfs or the bridge is killed, the call is not cancelled.** It runs to its end and is
   recorded as completed, although the agent saw an error.
-- G8 has to be repeated once pull requests 13 and 14 are merged, and G2 to G6 with it.
+- **On SIGTERM, `v0.1.0` can take calls for some seconds that it no longer runs.** One listener closes and
+  the others still accept. The bridge says that the outcome of such a call is unknown.
+  `v0.1.1` closes them together. **G2 to G6 and G8 have not been run again with it on WSL.**

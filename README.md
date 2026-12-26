@@ -38,7 +38,16 @@ Start the gateway with `omnilink --config gateway.json --port 8700`.
 Connect the client to `http://127.0.0.1:8700/mcp` with its bearer token.
 Keep credentials, databases and local configuration out of version control.
 
+An upstream's own tool error text reaches the caller only when the upstream has no
+credential to leak. It is withheld for upstreams with a `credential`, principal-mode
+credentials, a ContextBridge delegation, a URL query, or stdio `env` or `pass_env`.
+Set `"error_text": true` to show it (redact guardrails still apply), or `false` to
+withhold it from an upstream whose arguments or files hold a secret.
+
 ## Experimental clients
+
+Experimental: use OmniLink from any shell-capable agent or script on Linux, with the same
+authorization and auditing.
 
 [`clients/mcpfs-bridge`](clients/mcpfs-bridge/README.md) is a prototype that lets
 stdio-only MCP clients, such as mcpfs, use OmniLink. It is not part of the gateway, and
@@ -60,6 +69,9 @@ see [Mission profiles](docs/mission-profiles.md).
 
 See the [collaboration contracts](docs/agent-collaboration-contracts.md)
 for the versioned JSON schemas. This project is alpha software.
+
+OmniLink ACP was developed in a private repository before its public release in
+December 2026. This repository's history begins with that release.
 
 ## License
 

@@ -272,7 +272,8 @@ def gate(run):
                 "failed": [ask, send, ("invoke.result", who, capability, "failed", None, None)],
                 "schema": [ask, ("invoke.denied", who, capability, None, None, SCHEMA)],
                 "grant": [("invoke.authorize", who, capability, "deny", "invoke.unary", "no capability grant")],
-                "unresolved": []}[ending]
+                # Audited by the gateway itself: it names the principal, but no capability, as there is none.
+                "unresolved": [("invoke.denied", who, None, None, None, "unknown tool")]}[ending]
 
     def case(name, who, tool, arguments, ending, good, words="", call=run.call):
         capability = f"mcp:records/{tool.removeprefix('records__')}"
@@ -315,7 +316,7 @@ def gate(run):
     case("3: valid arguments still work afterwards", "reader", "records__total", {"values": [1]}, "completed",
          lambda o: json.loads(o) == {"total": 1, "count": 1})
 
-    # 4. Refused calls. A name that resolves to no capability leaves no audit record.
+    # 4. Refused calls. A name that resolves to no capability leaves one denial, which names none.
     texts = {
         case("4: a tool granted to nobody", "reader", "records__payroll", {"key": "alpha"}, "grant", None, REFUSED),
         case("4: the same, with invalid arguments", "reader", "records__payroll", {"no": 1}, "grant", None, REFUSED),
@@ -363,6 +364,7 @@ def gate(run):
           gateway.returncode)
     if fault == "process":
         subprocess.Popen(["sleep", "60"], env=run.env, start_new_session=True)
+        wait(lambda: processes(work), 5)         # its environment reads as empty for a moment after the start
     check("5: no process left", wait(lambda: not processes(work), 5), processes(work))
     check("5: no mount left", not mounts(work), mounts(work))
 

@@ -228,13 +228,37 @@ def test_a_database_with_another_branchs_schema_12_is_refused_untouched(tmp_path
     assert not (tmp_path / 'other.db.backups').exists()                   # refused before anything was written
 
 
-@pytest.mark.parametrize('version', [12, 13])
+@pytest.mark.parametrize('version', [12, 13, 14, 15])
 def test_a_genuine_database_opens(tmp_path, version):
     database = tmp_path / 'genuine.db'
     old_database(database, version)
     store = Store(database)
     assert store.schema_version == LATEST
     store.close()
+
+
+@pytest.mark.parametrize('later', [False, True])
+def test_a_schema_15_without_the_vault_backend_name_is_refused_untouched(tmp_path, monkeypatch, later):
+    """Schema 15 adds ``backend_name`` to an existing table, which the group membership
+    sync reads; a database that says 15 without it was made by another build."""
+    database = tmp_path / 'other.db'
+    old_database(database, 14)
+    conn = sqlite3.connect(database)
+    for statement in store_module._split_sql(dict(MIGRATIONS)[15]):        # everything else 15 makes
+        if 'ADD COLUMN backend_name' not in statement:
+            conn.execute(statement)
+    conn.execute('PRAGMA user_version = 15')
+    conn.commit()
+    conn.close()
+    if later:
+        following = LATEST + 1
+        monkeypatch.setattr(store_module, 'MIGRATIONS', [*MIGRATIONS, (following, 'CREATE TABLE later (id TEXT);')])
+        monkeypatch.setattr(store_module, 'LATEST', following)
+    before = digest(database)
+    with pytest.raises(StoreError, match='different build of schema 15.*backend_name.*pre-migration backup'):
+        Store(database)
+    assert digest(database) == before
+    assert not (tmp_path / 'other.db.backups').exists()
 
 
 @pytest.mark.parametrize('later', [False, True])

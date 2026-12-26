@@ -21,7 +21,8 @@ from omnilink.oauth import OAuthSettings
 
 from conftest import client, free_port
 from test_front import Setup
-from test_oauth import PASS, REDIRECT, World, _code_from, _hidden, authorize, exchange, listening, pkce, register, to_client
+from test_oauth import (PASS, REDIRECT, World, _code_from, _hidden, authorize, exchange, listening, pkce, register,
+                        to_client, without_random_values)
 
 
 async def _world(tmp_path, **settings):
@@ -92,13 +93,15 @@ def selected(page) -> list[str]:
 async def test_nobody_sees_principal_names_before_signing_in(world):
     w = world
     _, _, _, page = await start(w)
-    assert 'alice' not in page.text and 'bob' not in page.text
+    shown = without_random_values(page.text)
+    assert 'alice' not in shown and 'bob' not in shown
     assert '<select' not in page.text and 'name="principal"' not in page.text
     assert 'After you sign in, you choose' in page.text and '>Sign in</button>' in page.text
     # A wrong sign-in shows no names either.
     _, _, request_id, page = await start(w)
     wrong = await sign_in(w, request_id, page, passphrase='not the passphrase')
-    assert wrong.status_code == 401 and 'alice' not in wrong.text and '<select' not in wrong.text
+    shown = without_random_values(wrong.text)
+    assert wrong.status_code == 401 and 'alice' not in shown and 'bob' not in shown and '<select' not in shown
 
 
 async def test_after_signing_in_the_administrator_chooses_from_the_enabled_principals(world):

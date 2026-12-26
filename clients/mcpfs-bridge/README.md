@@ -88,7 +88,7 @@ MCPFS_TOOL_TIMEOUT=360 mcpfs-fusefs mount stdio:// /mnt/omnilink -- python /path
   and one that reaches the limit reports an error. Check before you repeat such a call:
   neither mcpfs nor the bridge does so by itself.
 - OmniLink runs at most 32 calls of one principal at a time, and answers any more with
-  "Tool is not permitted"; its audit log has the reason. Calls that waited for the gateway
+  "Gateway is busy; retry later"; its audit log has the reason. Calls that waited for the gateway
   all arrive at once when it is back.
 - A program that starts with a mount namespace of its own (a sandbox, a container) while
   the mount is up can hold a copy of it. mcpfs and the bridge then run on after
@@ -100,10 +100,12 @@ MCPFS_TOOL_TIMEOUT=360 mcpfs-fusefs mount stdio:// /mnt/omnilink -- python /path
   Linux, which is the default: `wsl.exe -u root` asks for no password, and Windows drives
   are open to all accounts. Turn off `interop` and `automount` in `/etc/wsl.conf` of a distribution
   that agents use.
+- An agent whose sandbox hides the home folder, such as Antigravity CLI, needs `mcpfs-fusefs` outside it. The tools
+  on the mount run that program, and otherwise fail with "No such file or directory" before anything is sent.
 - Only messages answering a request are relayed: there is no listening stream, so
   notifications such as `tools/list_changed` do not reach the client.
 - Tested on Linux with mcpfs over FUSE at the commit above. On WSL 2, tested
-  with read-only tools and a local gateway. Not tested: virtio-fs, or a gateway behind a
-  public tunnel.
-- [qualification.md](qualification.md) has the threat model, the gates still to pass and
-  the results so far.
+  with a local gateway, and with a real computer through a gateway behind a public tunnel.
+  Not tested: virtio-fs.
+- [qualification.md](qualification.md) has the threat model, the gates, their results
+  and what those do not cover.

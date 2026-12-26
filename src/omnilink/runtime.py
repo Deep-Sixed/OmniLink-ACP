@@ -241,6 +241,11 @@ class Runtime:
         self._tasks = [asyncio.create_task(self._watch_configuration(), name="omnilink-config"),
                        asyncio.create_task(self._watch_revocations(), name="omnilink-revocations")]
 
+    async def stop_calls(self) -> None:
+        """Send nothing more; cancel the calls in flight and record their outcomes."""
+        if self.dispatcher is not None:
+            await self.dispatcher.stop(STOP_CALLS)
+
     async def stop(self) -> None:
         """Calls in flight are cancelled and their outcomes recorded (bounded by
         ``STOP_CALLS``); watchers are cancelled; jobs (changes, migrations) are never cancelled but
@@ -248,8 +253,7 @@ class Runtime:
         is released before its holder's commit; then requested sweeps (started by
         those jobs too) are cancelled; then the store closes."""
         self._stopping = True
-        if self.dispatcher is not None:
-            await self.dispatcher.stop(STOP_CALLS)
+        await self.stop_calls()
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -436,7 +440,7 @@ class Runtime:
         """One revocation sweep; never two at once."""
         async with self._sweep_lock:
             self.sweeps += 1
-            revision = self.registry.policy_revision()
+            revision = await asyncio.to_thread(self.registry.policy_revision)     # off the loop, as below
             try:
                 affected = await self.ledger.enforce_revocations()
             except asyncio.CancelledError:
@@ -479,7 +483,9 @@ class Runtime:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self.ledger.purge)
             with contextlib.suppress(Exception):
-                if self.registry.policy_revision() != self._revision or \
-                        loop.time() - last_sweep >= self.intervals.sweep:
+                # Read off the event loop: the store's lock is held for a whole
+                # transaction, and a change's transaction must never stall the loop.
+                revision = await asyncio.to_thread(self.registry.policy_revision)
+                if revision != self._revision or loop.time() - last_sweep >= self.intervals.sweep:
                     last_sweep = loop.time()
                     await self.sweep()

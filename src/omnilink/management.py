@@ -333,6 +333,7 @@ _FIXED_MESSAGES = frozenset({
     "each server must be an object", "server namespace must match [a-z][a-z0-9-]{0,23}",
     "http server needs a url", "stdio env must be an object",
     "stdio args must be a list of strings", "stdio pass_env must be a list of variable names",
+    "error_text must be true or false",
     "Unsupported transport", "upstream URL is malformed", "upstream URL must use http or https",
     "upstream URL must not contain credentials", "upstream URL has no host", "upstream host does not resolve",
     "plain http is only allowed to loopback; use https", "credential must be an object",
@@ -414,9 +415,14 @@ def _int(value: Any) -> bool:
 
 
 # ``tls`` (5c-2): the upstream's TLS policy (CA file, client certificate, minimum version).
-UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allow_private", "tls"},
+# ``error_text``: whether an MCP upstream's own tool error text may reach callers.
+UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allow_private", "tls", "error_text",
+                            # Per-principal credentials (principal_credentials): each principal's own,
+                            # and the operator's pinned catalogue for discovery.
+                            "credential_mode", "catalogue"},
                    # sandbox (5c-3a): the stdio upstream's sandbox allowances, or false.
-                   "stdio": {"namespace", "transport", "command", "args", "env", "pass_env", "cwd", "sandbox"},
+                   "stdio": {"namespace", "transport", "command", "args", "env", "pass_env", "cwd", "sandbox",
+                             "error_text"},
                    # An A2A agent (4b): its JSON-RPC endpoint and, optionally, its card's URL.
                    "a2a": {"namespace", "transport", "url", "card_url", "credential", "allow_private", "tls"},
                    # A REST API (4c): calls go only to base_url; the document is read from
@@ -428,9 +434,9 @@ UPSTREAM_FIELDS = {"http": {"namespace", "transport", "url", "credential", "allo
                             "allow_private", "tls"},
                    # ContextBridge's Computer Engine (4e): an MCP upstream reached only by delegation.
                    "contextbridge": {"namespace", "transport", "url", "resource", "catalogue", "allow_private",
-                                     "tls"}}
+                                     "tls", "error_text"}}
 _UPSTREAM_STRINGS = ("namespace", "url", "command", "cwd", "card_url", "base_url", "openapi_url", "openapi_file",
-                     "descriptor_set", "resource", "catalogue")
+                     "descriptor_set", "resource", "catalogue", "credential_mode")
 
 
 def _expected(body: dict) -> tuple[str, int] | None:
@@ -1476,12 +1482,19 @@ class Management:
                 # A changed destination, credential reference or flag shows as a new
                 # revision; nothing derived from those values is returned.
                 "has_credential": r["credential_ref"] is not None,
+                # Whose credential an http upstream's calls carry: its own (shared), or
+                # each calling principal's own (principal).
+                "credential_mode": (destination.get("credential_mode", "shared")
+                                    if destination.get("transport") == "http" else None),
                 # The approved private addresses and networks (5c-3a).
                 "allow_private": [str(n) for n in private_networks(flags)],
                 # A stdio upstream outside the sandbox (5c-3a: the operator's sandbox: false).
                 "unsandboxed": destination.get("transport") == "stdio" and destination.get("sandbox") is False,
                 # Whether the upstream has its own TLS policy (5c-2); its paths are not shown.
                 "custom_tls": bool(flags.get("tls")),
+                # The operator's error_text setting, or null: never the default that applies
+                # then, which is derived from the destination.
+                "error_text": flags.get("error_text"),
                 "enabled": bool(r["enabled"]), "state": r["state"], "revision": r["revision"],
                 "current_snapshot_id": r["current_snapshot_id"],
                 "stale": r["namespace"] in self.runtime.state.stale,
@@ -2403,13 +2416,13 @@ async def serve(runtime: Any, port: int | None = None, sock: socket.socket | Non
     gateway's listeners are (7a). ``guard`` is the process's connection admission
     (``listeners.ConnectionGuard``), shared with the other listeners; a guard of its
     own when not given."""
-    from .listeners import ConnectionGuard
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
     guard = guard if guard is not None else ConnectionGuard.for_process()
     sock = sock if sock is not None else bind(port)
     config = uvicorn.Config(Management(runtime, oauth, endpoints).app(), host=LOOPBACK, log_level="warning",
                             lifespan="off", access_log=False, **guard.options(uvicorn_tls(tls)))
     try:
-        await uvicorn.Server(config).serve(sockets=[sock])
+        await serve_listener(config, guard, [sock])
     finally:
         sock.close()
