@@ -17,7 +17,7 @@ from fastmcp.exceptions import ToolError
 
 import omnilink.contextbridge as cb
 from omnilink.contextbridge import (ContextBridgeConfigError, Contracts, Delegations, TokenFiles, device_of, link,
-                                    filter_device_listing, names_device, names_no_device,
+                                    device_parameters, filter_device_listing, names_devices,
                                     load_catalogue, parse_contextbridge)
 from omnilink.front import build_front
 
@@ -71,11 +71,13 @@ class World:
         return [e for e in self.audit() if e.get('tool') or e.get('event') in ('tool_call', 'call')]
 
 
-async def start(tmp_path, *, bridge_kwargs=None, **cfg):
+async def start(tmp_path, *, bridge_kwargs=None, upstream=None, **cfg):
     bridge_cm = running(tmp_path / 'bridge', **(bridge_kwargs or {}))
     bridge = await bridge_cm.__aenter__()
     setup = Setup(tmp_path)
-    setup.write(configured(setup, bridge, await catalogue(bridge, tmp_path / 'cb-tools.json'), **cfg))
+    written = configured(setup, bridge, await catalogue(bridge, tmp_path / 'cb-tools.json'), **cfg)
+    written['contextbridge'][0].update(upstream or {})
+    setup.write(written)
     runtime_cm = setup.runtime()
     runtime = await runtime_cm.__aenter__()
     serve_cm = serve(build_front(runtime))
@@ -127,22 +129,32 @@ def test_the_device_is_normalized_from_the_final_arguments():
         assert device_of(bad) is None
 
 
-def test_a_call_names_no_device_only_when_its_tool_has_no_device_parameter():
-    no_device = json.dumps({'type': 'object', 'properties': {}})
-    with_device = json.dumps({'type': 'object', 'properties': {'path': {}, 'device': {}}})
-    assert names_no_device({}, no_device)                                  # list_devices on a gateway
-    assert not names_no_device({}, with_device)                            # ``local`` when absent, as before
-    assert not names_no_device({'device': 'hermes'}, no_device)            # named anyway: still checked
-    assert not names_no_device({}, None)                                   # no schema: as before
-    assert not names_no_device({}, json.dumps({'type': 'object'}))         # unknown parameters: as before
-    assert not names_no_device({}, 'not json') and not names_no_device('x', no_device)
+NO_DEVICE = json.dumps({'type': 'object', 'properties': {'job_id': {}}})
+WITH_DEVICE = json.dumps({'type': 'object', 'properties': {'path': {}, 'device': {}}})
+COPY = json.dumps({'type': 'object', 'properties': {'source_device': {}, 'destination_device': {}}})
+BOTH = ('source_device', 'destination_device')
 
 
-def test_a_call_names_its_device_only_with_a_device_name():
-    assert names_device({'device': 'desktop'}) and names_device({'device': 'local', 'path': 'x'})
-    assert not names_device({}) and not names_device({'device': None}) and not names_device({'device': 3})
-    assert not names_device(None) and not names_device(['device'])
+def test_the_parameters_that_name_a_calls_devices():
+    assert device_parameters({}, NO_DEVICE) == ()                          # list_devices on a gateway
+    assert device_parameters({}, WITH_DEVICE) == ('device',)               # ``local`` when absent
+    assert device_parameters({'device': 'hermes'}, NO_DEVICE) == ('device',)       # named anyway: still checked
+    assert device_parameters({}, COPY) == BOTH                             # a copy names two devices
+    assert device_parameters({'source_device': 'hermes'}, NO_DEVICE) == ('source_device',)
+    for unknown in (None, 'not json', json.dumps({'type': 'object'})):     # unknown parameters
+        assert device_parameters({}, unknown) == ('device',)
+        assert device_parameters({'source_device': 'x'}, unknown) == ('device', 'source_device')
+    assert device_parameters('x', NO_DEVICE) == ('device',)
 
+
+def test_a_call_names_its_devices_only_with_device_names():
+    assert names_devices({'device': 'desktop'}, WITH_DEVICE)
+    assert names_devices({'device': 'local', 'path': 'x'}, WITH_DEVICE)
+    for arguments in ({}, {'device': None}, {'device': 3}, None, ['device']):
+        assert not names_devices(arguments, WITH_DEVICE)
+    assert not names_devices({'job_id': 'x'}, NO_DEVICE)
+    assert names_devices({'source_device': 'desktop', 'destination_device': 'local'}, COPY)
+    assert not names_devices({'source_device': 'desktop'}, COPY)            # the other is ``local`` by default
 
 
 def ignoring_requested_devices(monkeypatch):
@@ -181,11 +193,11 @@ async def test_a_tool_without_a_device_is_not_refused_for_a_delegation_without_l
 
 
 async def test_contextbridges_error_text_is_shown_for_a_call_that_names_its_device(tmp_path, monkeypatch):
-    """A tool error's text reaches the caller when the call names its device: then
-    ContextBridge answers about that device. A call naming none can be answered with
+    """Where the operator allows this upstream's error text, it reaches the caller when
+    the call names its device: then ContextBridge answers about that device. A call naming none can be answered with
     a choice of devices the delegation does not show, so it gets the fixed text."""
     ignoring_requested_devices(monkeypatch)
-    w, close = await start(tmp_path)
+    w, close = await start(tmp_path, upstream={'error_text': True})
     try:
         await delegate(w.runtime, w.bridge, 'alice', devices=('local', 'workstation'))
         async with w.client() as c:
@@ -196,6 +208,17 @@ async def test_contextbridges_error_text_is_shown_for_a_call_that_names_its_devi
             assert str(named.value) == 'No such file: missing.txt'
             with pytest.raises(ToolError, match='^Upstream returned a tool error$'):     # local, by default
                 await c.call_tool('cb__read_file', {'path': 'missing.txt'})
+    finally:
+        await close()
+
+
+async def test_contextbridges_error_text_is_withheld_by_default(tmp_path):
+    w, close = await start(tmp_path)
+    try:
+        await delegate(w.runtime, w.bridge, 'alice', devices=('local',))
+        async with w.client() as c:
+            with pytest.raises(ToolError, match='^Upstream returned a tool error$'):
+                await c.call_tool('cb__read_file', {'path': 'missing.txt', 'device': 'local'})
     finally:
         await close()
 
@@ -214,6 +237,28 @@ def test_a_device_listing_shows_only_the_delegated_devices():
     assert 'hermes' not in json.dumps(out)
     only_text = filter_device_listing({'content': value['content']}, ('nothing',))
     assert only_text == {'content': [{'type': 'text', 'text': '{"devices":[]}'}]}
+
+
+def job(source, destination):
+    return {'job_id': 'j1', 'state': 'completed', 'source_device': source, 'destination_device': destination}
+
+
+def answer(body):
+    return {'content': [{'type': 'text', 'text': json.dumps(body)}], 'structuredContent': body}
+
+
+def test_a_copy_job_shows_only_when_both_its_devices_are_delegated():
+    seen = ('desktop', 'workstation')
+    ours, theirs = job('desktop', 'workstation'), [job('desktop', 'hermes'), job('hermes', 'desktop')]
+    out = filter_device_listing(answer({'jobs': [ours, *theirs]}), seen)
+    assert out['structuredContent'] == {'jobs': [ours]} == json.loads(out['content'][0]['text'])
+    assert filter_device_listing(answer({'jobs': []}), seen)['structuredContent'] == {'jobs': []}
+    assert filter_device_listing(answer(ours), seen)['structuredContent'] == ours
+    for hidden in theirs:
+        assert filter_device_listing(answer(hidden), seen) is None
+    for unknown in ({'jobs': [ours], 'gateway': 'x'}, {'jobs': [{'job_id': 'j1'}]}, {'jobs': {}},
+                    {k: v for k, v in ours.items() if k != 'destination_device'}):
+        assert filter_device_listing(answer(unknown), seen) is None
 
 
 @pytest.mark.parametrize('value', [
@@ -246,6 +291,42 @@ async def test_a_listing_shows_a_delegated_device_and_still_fails_closed_end_to_
         async with w.client() as c:
             with pytest.raises(ToolError):
                 await c.call_tool('cb__list_devices', {})
+    finally:
+        await close()
+
+
+async def test_copies_are_answered_and_both_their_devices_are_checked(tmp_path, monkeypatch):
+    """Found in production: a copy names ``source_device`` and ``destination_device``, not
+    ``device``, so neither was checked, and its answer was refused as an unknown listing
+    although the copy had run."""
+    ignoring_requested_devices(monkeypatch)
+    names = ('copy_file', 'sync_folders', 'copy_status', 'copy_cancel')
+    w, close = await start(tmp_path, alice=(READ, *(f'mcp:cb/{n}' for n in names)),
+                           bridge_kwargs={'allow_scopes': ('computer:read', 'computer:write'), 'writable': True})
+    try:
+        scopes = ('computer:read', 'computer:write')
+        await delegate(w.runtime, w.bridge, 'alice', scopes=scopes)
+        paths = {'source_path': 'hello.txt', 'destination_path': 'copy.txt'}
+        async with w.client() as c:
+            done = (await c.call_tool('cb__copy_file', paths)).structured_content
+            assert done['state'] == 'completed'
+            assert (w.bridge.files / 'copy.txt').read_bytes() == (w.bridge.files / 'hello.txt').read_bytes()
+            listed = (await c.call_tool('cb__copy_status', {})).structured_content
+            assert [j['job_id'] for j in listed['jobs']] == [done['job_id']]
+            one = (await c.call_tool('cb__copy_status', {'job_id': done['job_id']})).structured_content
+            assert one['state'] == 'completed'
+            before = len(w.audit())
+            for tool in ('cb__copy_file', 'cb__sync_folders'):             # nothing reaches ContextBridge
+                for named in ('source_device', 'destination_device'):
+                    with pytest.raises(ToolError):
+                        await c.call_tool(tool, {**paths, named: 'hermes'})
+            assert len(w.audit()) == before
+        # A delegation without the job's device no longer sees the job.
+        await delegate(w.runtime, w.bridge, 'alice', devices=('desktop',), scopes=scopes)
+        async with w.client() as c:
+            assert (await c.call_tool('cb__copy_status', {})).structured_content == {'jobs': []}
+            with pytest.raises(ToolError):
+                await c.call_tool('cb__copy_file', paths)                  # local, by default: not delegated
     finally:
         await close()
 

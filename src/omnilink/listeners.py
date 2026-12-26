@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import h11
+import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 _log = logging.getLogger("omnilink.listeners")
@@ -49,6 +50,7 @@ FD_TARGET = 65536              # the soft descriptor limit asked for at start
 FD_WARNING = 4096              # below this, start-up warns that the budget is small
 MAX_CONNECTIONS = 8192         # the connection budget's ceiling
 MAX_PENDING = 256              # the ceiling on connections still sending headers
+STOP_TIMEOUT = 10.0            # how long a cancelled listener may take to stop
 
 
 def raise_descriptor_limit(target: int = FD_TARGET) -> int:
@@ -106,6 +108,7 @@ class ConnectionGuard:
     refused: int = 0
     evicted: int = 0
     timed_out: int = 0
+    stopping: asyncio.Event = field(default_factory=asyncio.Event)     # set by a signal; the CLI then stops every listener
 
     def __post_init__(self) -> None:
         if self.max_connections < 1 or self.max_pending < 1 or not self.header_timeout > 0:
@@ -163,13 +166,42 @@ class ConnectionGuard:
         return {"http": self.protocol, "ws": "none", **(tls_options or {})}
 
 
+class _Server(uvicorn.Server):
+    """Every uvicorn server installs signal handlers, and only those of the last one to start
+    are called: it tells the others, through the guard they share."""
+
+    def __init__(self, config: uvicorn.Config, stopping: asyncio.Event) -> None:
+        super().__init__(config)
+        self._stopping, self._loop = stopping, asyncio.get_running_loop()
+
+    def handle_exit(self, sig: int, frame: Any) -> None:
+        super().handle_exit(sig, frame)
+        # Not raised again when this server has stopped: the next one's handler would take
+        # a repeated SIGINT as a request not to wait for its connections.
+        self._captured_signals.clear()
+        self._loop.call_soon_threadsafe(self._stopping.set)
+
+
+async def serve(config: uvicorn.Config, guard: ConnectionGuard, sockets: list | None = None) -> None:
+    """Serve until a signal or cancelled. Cancelling stops through the server: it closes its
+    sockets first, and its lifespan ends in order."""
+    server = _Server(config, guard.stopping)
+    running = asyncio.create_task(server.serve(sockets=sockets))
+    try:
+        await asyncio.shield(running)
+    except asyncio.CancelledError:
+        server.should_exit = True
+        await asyncio.wait({running}, timeout=STOP_TIMEOUT)
+        raise
+
+
 class GuardedH11Protocol(H11Protocol):
     """uvicorn's h11 protocol, admitted and timed by ``guard``."""
     guard: ConnectionGuard
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._admitted = False
+        self._admitted = self._counted = False
         self._deadline: asyncio.TimerHandle | None = None
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
@@ -177,7 +209,7 @@ class GuardedH11Protocol(H11Protocol):
             self.transport = transport
             transport.abort()
             return
-        self._admitted = True
+        self._admitted = self._counted = True
         super().connection_made(transport)
         self._track()
 
@@ -196,12 +228,18 @@ class GuardedH11Protocol(H11Protocol):
             return
         self._admitted = False
         self._stop_waiting()
-        self.guard.closed(self)
+        self._release()
         super().connection_lost(exc)
 
     def shutdown(self) -> None:
         if self._admitted:
             super().shutdown()
+
+    def _release(self) -> None:
+        """Give this connection's place in the budget back, once."""
+        if self._counted:
+            self._counted = False
+            self.guard.closed(self)
 
     # -- waiting for headers ------------------------------------------------------------------------------
 
@@ -236,6 +274,9 @@ class GuardedH11Protocol(H11Protocol):
         self.guard.done_waiting(self)
         if not self.transport.is_closing():
             self.transport.abort()
+        # Not when the event loop gets to closing it: a burst accepted in one turn would find
+        # the budget taken by connections that are gone, and a complete request refused.
+        self._release()
 
 
 # -- the event loop's own accept errors ---------------------------------------------------------------------

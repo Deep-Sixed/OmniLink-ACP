@@ -86,6 +86,8 @@ TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 DEVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SCOPE = re.compile(r"[a-z]+:[a-z_]+")
 DEFAULT_DEVICE = "local"
+COPY_PARAMETERS = ("source_device", "destination_device")          # copy_file and sync_folders
+DEVICE_PARAMETERS = ("device", *COPY_PARAMETERS)
 TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
 
@@ -119,7 +121,7 @@ def parse_contextbridge(entry: Any) -> tuple[str, dict, None, dict]:
     There is no upstream credential: every call carries its caller's own delegation."""
     if not isinstance(entry, dict):
         raise ContextBridgeConfigError("each ContextBridge upstream must be an object")
-    allowed = {"namespace", "url", "resource", "catalogue", "allow_private", "tls"}
+    allowed = {"namespace", "url", "resource", "catalogue", "allow_private", "tls", "error_text"}
     if set(entry) - allowed:
         raise ContextBridgeConfigError("unknown ContextBridge fields; allowed: " + ", ".join(sorted(allowed)))
     namespace = entry.get("namespace")
@@ -141,6 +143,8 @@ def parse_contextbridge(entry: Any) -> tuple[str, dict, None, dict]:
     parse_entry_allow_private(entry, flags, ContextBridgeConfigError)
     from .tls import parse_upstream_tls
     parse_upstream_tls(entry, flags, ContextBridgeConfigError)
+    from .mcp_backend import parse_error_text
+    parse_error_text(entry, flags, ContextBridgeConfigError)
     return namespace, {"transport": "contextbridge", "url": url, "resource": resource,
                        "catalogue": catalogue}, None, flags
 
@@ -184,59 +188,80 @@ def load_catalogue(path: str) -> list[CapabilityDescriptor]:
     return out
 
 
-def device_of(arguments: Any) -> str | None:
-    """The device a call names, normalized (``local`` when absent); None if invalid."""
+def device_of(arguments: Any, parameter: str = "device") -> str | None:
+    """The device one parameter names, normalized (``local`` when absent); None if invalid."""
     if not isinstance(arguments, dict):
         return None
-    device = arguments.get("device", DEFAULT_DEVICE)
+    device = arguments.get(parameter, DEFAULT_DEVICE)
     if device is None:
         device = DEFAULT_DEVICE
     return device if isinstance(device, str) and DEVICE.fullmatch(device) else None
 
 
-def names_device(arguments: Any) -> bool:
-    """True when the arguments name a device themselves (a string, not absent or
-    null). ContextBridge's answer to such a call names no device but the ones the
-    call names; a call naming none can be answered with a choice of devices."""
-    return isinstance(arguments, dict) and isinstance(arguments.get("device"), str)
-
-
-def names_no_device(arguments: Any, input_schema: str | None) -> bool:
-    """True when a call is not about any one device: the tool's approved input schema
-    has no ``device`` parameter and the arguments name none (``list_devices`` on a
-    ContextBridge gateway). Such a call has no device to check against the delegation;
-    ContextBridge still applies the grant's scopes and devices. Without a schema, or
-    when the schema has a ``device`` parameter, the call names one (``local`` when
-    absent), as before."""
-    if input_schema is None or not isinstance(arguments, dict) or "device" in arguments:
-        return False
+def device_parameters(arguments: Any, input_schema: str | None) -> tuple[str, ...]:
+    """The parameters of a call that name a device: ``device``, or a copy's
+    ``source_device`` and ``destination_device``. One counts when the tool's approved
+    input schema declares it (``local`` when the arguments leave it out) or the
+    arguments give it anyway. Empty when the call is not about any one device
+    (``list_devices`` and ``copy_status`` on a ContextBridge gateway): it has no device
+    to check against the delegation, and ContextBridge still applies the grant's scopes
+    and devices. Without a usable schema, ``device`` is assumed."""
+    declared: Any = None
     try:
-        schema = json.loads(input_schema)
+        schema = json.loads(input_schema) if input_schema is not None else None
     except ValueError:
-        return False
-    if not isinstance(schema, dict) or schema.get("type") != "object":
-        return False
-    properties = schema.get("properties")             # declared explicitly; none declared is unknown
-    return isinstance(properties, dict) and "device" not in properties
+        schema = None
+    if isinstance(schema, dict) and schema.get("type") == "object":
+        declared = schema.get("properties")          # declared explicitly; none declared is unknown
+    if not isinstance(declared, dict) or not isinstance(arguments, dict):
+        declared = {"device": {}}
+    given = arguments if isinstance(arguments, dict) else {}
+    return tuple(p for p in DEVICE_PARAMETERS if p in declared or p in given)
 
 
-def _visible_devices(listing: Any, devices: tuple[str, ...]) -> dict | None:
-    """``{"devices": [...]}`` with only the rows for ``devices``; None if the listing
-    is not exactly that shape (one key, a list of objects each naming a device)."""
-    if not isinstance(listing, dict) or set(listing) != {"devices"} or not isinstance(listing["devices"], list):
+def names_devices(arguments: Any, input_schema: str | None) -> bool:
+    """True when the arguments themselves name every device the call is about (strings,
+    not absent or null). ContextBridge's answer to such a call names no device but the
+    ones the call names; any other call can be answered with a choice of devices."""
+    parameters = device_parameters(arguments, input_schema)
+    return bool(parameters) and isinstance(arguments, dict) \
+        and all(isinstance(arguments.get(p), str) for p in parameters)
+
+
+def _is_job(row: Any) -> bool:
+    return isinstance(row, dict) and all(isinstance(row.get(k), str) for k in ("job_id", *COPY_PARAMETERS))
+
+
+def _visible(answer: Any, devices: tuple[str, ...]) -> dict | None:
+    """An answer reduced to ``devices``, or None if it is not exactly a known shape:
+    ``{"devices": [...]}`` (``list_devices``), ``{"jobs": [...]}`` (``copy_status``), each
+    row naming its device or devices, or one copy job. A job shows only when both its
+    devices do."""
+    if not isinstance(answer, dict):
         return None
-    rows = listing["devices"]
-    if not all(isinstance(row, dict) and isinstance(row.get("device"), str) for row in rows):
-        return None
-    return {"devices": [row for row in rows if row["device"] in devices]}
+
+    def job_shown(job: dict) -> bool:
+        return all(job[k] in devices for k in COPY_PARAMETERS)
+
+    if set(answer) == {"devices"} and isinstance(answer["devices"], list):
+        rows = answer["devices"]
+        if not all(isinstance(row, dict) and isinstance(row.get("device"), str) for row in rows):
+            return None
+        return {"devices": [row for row in rows if row["device"] in devices]}
+    if set(answer) == {"jobs"} and isinstance(answer["jobs"], list):
+        if not all(_is_job(row) for row in answer["jobs"]):
+            return None
+        return {"jobs": [row for row in answer["jobs"] if job_shown(row)]}
+    return answer if _is_job(answer) and job_shown(answer) else None
 
 
 def filter_device_listing(value: Any, devices: tuple[str, ...]) -> dict | None:
-    """The result of a delegated call that names no device (``list_devices``), reduced
-    to the delegation's devices (6b). ContextBridge's grant bounds which devices can be
+    """The result of a delegated call that names no device (``list_devices``, and
+    ``copy_status`` and the other tools taking a copy's job id), reduced to the
+    delegation's devices (6b). ContextBridge's grant bounds which devices can be
     *called*, but its listing shows every device the gateway has; the delegation
-    decides what this principal may see. Only the known shape is passed: text content
-    holding the listing as JSON, and optionally the same listing as structured content.
+    decides what this principal may see. Only the known shapes are passed: text content
+    holding the answer as JSON, and optionally the same answer as structured content.
     Anything else is refused (None), so nothing unrecognized reaches the caller."""
     if not isinstance(value, dict) or set(value) - {"content", "structuredContent"}:
         return None
@@ -252,13 +277,13 @@ def filter_device_listing(value: Any, devices: tuple[str, ...]) -> dict | None:
             listing = json.loads(block["text"])
         except ValueError:
             return None
-        visible = _visible_devices(listing, devices)
+        visible = _visible(listing, devices)
         if visible is None:
             return None
         out_content.append({"type": "text", "text": json.dumps(visible, separators=(",", ":"))})
     out: dict = {"content": out_content}
     if "structuredContent" in value:
-        visible = _visible_devices(value["structuredContent"], devices)
+        visible = _visible(value["structuredContent"], devices)
         if visible is None:
             return None
         out["structuredContent"] = visible

@@ -13,7 +13,7 @@ from omnilink.management import Management
 
 from test_consent_principal import options, sign_in, start
 from test_dashboard import browser_test, registry_console  # noqa: F401
-from test_oauth import flow, tools, world  # noqa: F401
+from test_oauth import flow, tools, without_random_values, world  # noqa: F401
 from test_registry_mode import _migrate, plane  # noqa: F401
 
 
@@ -86,7 +86,7 @@ async def test_a_renamed_client_keeps_its_sign_in(world):  # noqa: F811
 async def test_the_sign_in_page_shows_names_only_after_signing_in(world):  # noqa: F811
     world.runtime.registry.set_display_name('bob', 'Bob <b>&</b> co')
     _, _, request_id, page = await start(world)
-    assert 'Bob' not in page.text
+    assert 'Bob' not in without_random_values(page.text)
     page = await sign_in(world, request_id, page)
     assert 'bob' in options(page) and 'alice' in options(page)            # what is submitted is still the id
     assert '>Bob &lt;b&gt;&amp;&lt;/b&gt; co (bob)</option>' in page.text and '>alice</option>' in page.text
