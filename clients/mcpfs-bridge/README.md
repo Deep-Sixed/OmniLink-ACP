@@ -1,4 +1,4 @@
-# mcpfs bridge (experimental)
+# mcpfs bridge
 
 Mount an OmniLink principal's tools as shell commands with
 [mcpfs](https://github.com/openai/mcpfs), which cannot sign in with OAuth, refresh a
@@ -7,7 +7,7 @@ those three things and relays everything else:
 
     shell command -> mcpfs (FUSE) -> bridge (stdio) -> OmniLink -> upstream
 
-It is a **prototype and a client**, not part of the gateway or of the `omnilink-acp`
+It is a **client**, not part of the gateway or of the `omnilink-acp`
 package. OmniLink still authenticates the principal and authorizes, revokes and audits
 every call. mcpfs itself is described upstream as a demo, not production ready.
 

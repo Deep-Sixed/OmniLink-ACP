@@ -1,6 +1,6 @@
 # Qualification of the mcpfs bridge
 
-The bridge is experimental. **It is not approved for production use.** This page has its
+The bridge has passed gates G1 to G10. **It is not approved for production use.** This page has its
 threat model, the gates it has to pass, in order, and the results so far.
 
 ## Rules
