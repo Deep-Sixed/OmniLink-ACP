@@ -1,7 +1,7 @@
 # Qualification of the mcpfs bridge
 
-The bridge is experimental. **It is not approved for production use.** This page has its
-threat model, the gates it has to pass, in order, and the results so far.
+This page documents the threat model, test sequence and results for shell access
+through MCPFS. **The bridge has not been approved for production use.**
 
 ## Rules
 
