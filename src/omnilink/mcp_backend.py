@@ -50,6 +50,22 @@ class ServerConfigError(ValueError):
     pass
 
 
+# The fields a ``servers[]`` entry may have, per transport. Anything else is refused:
+# a misspelled or unsupported key, above all a credential one, must never be dropped
+# silently, leaving the operator believing a setting is in force.
+SERVER_FIELDS = {"http": frozenset({"namespace", "transport", "url", "credential", "credential_mode", "catalogue",
+                                    "allow_private", "tls", "error_text"}),
+                 "stdio": frozenset({"namespace", "transport", "command", "args", "env", "pass_env", "cwd",
+                                     "sandbox", "error_text"})}
+
+
+def _known_fields(server: dict, kind: str) -> None:
+    unknown = set(server) - SERVER_FIELDS[kind]
+    if unknown:
+        raise ServerConfigError(f"unknown {kind} server fields {sorted(map(str, unknown))}; allowed: "
+                                + ", ".join(sorted(SERVER_FIELDS[kind])))
+
+
 def parse_server(server: Any) -> tuple[str, dict, str | None, dict]:
     """One ``servers[]`` entry of the operator configuration, validated, as
     ``(namespace, destination, credential_ref, flags)``."""
@@ -89,6 +105,7 @@ def parse_server(server: Any) -> tuple[str, dict, str | None, dict]:
             credential_ref = canonical_json(server["credential"])
         parse_entry_allow_private(server, flags, ServerConfigError)
         parse_upstream_tls(server, flags, ServerConfigError)
+        _known_fields(server, "http")
         parse_error_text(server, flags, ServerConfigError)
     elif kind == "stdio":
         if "tls" in server:
@@ -117,6 +134,7 @@ def parse_server(server: Any) -> tuple[str, dict, str | None, dict]:
             destination["sandbox"] = False
         elif sandbox.to_json():
             destination["sandbox"] = sandbox.to_json()
+        _known_fields(server, "stdio")
         _stdio(destination)          # validates now, as Phase 2b did at start-up
         parse_error_text(server, flags, ServerConfigError)
     else:

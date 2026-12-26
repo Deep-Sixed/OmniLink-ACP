@@ -46,6 +46,9 @@ withhold it from an upstream whose arguments or files hold a secret.
 
 ## Experimental clients
 
+Experimental: use OmniLink from any shell-capable agent or script on Linux, with the same
+authorization and auditing.
+
 [`clients/mcpfs-bridge`](clients/mcpfs-bridge/README.md) is a prototype that lets
 stdio-only MCP clients, such as mcpfs, use OmniLink. It is not part of the gateway, and
 installing `omnilink-acp` does not install it.
