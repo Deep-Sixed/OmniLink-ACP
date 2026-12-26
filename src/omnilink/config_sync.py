@@ -118,6 +118,9 @@ class SyncReport:
     grants_needing_approval: list[tuple[str, str]] = field(default_factory=list)
 
 
+TOP_LEVEL = frozenset({"servers", "agents", "apis", "grpc", "contextbridge", "clients", "guardrails"})
+
+
 def parse_config(config: Any) -> tuple[dict[str, Server], dict[str, ClientRecord]]:
     """Validate the whole configuration; nothing is written on any error."""
     if not isinstance(config, dict):
@@ -126,6 +129,11 @@ def parse_config(config: Any) -> tuple[dict[str, Server], dict[str, ClientRecord
         raise ConfigError("top-level allow_tools was removed in Phase 2b; use clients[].allow")
     if "vault" in config:
         raise ConfigError("the vault block goes in the operator's --vault file, in both modes, not here")
+    unknown = set(config) - TOP_LEVEL
+    if unknown:
+        # A misspelled section (``server``, ``client``) is refused, never dropped.
+        raise ConfigError(f"unknown top-level fields {sorted(map(str, unknown))}; allowed: "
+                          + ", ".join(sorted(TOP_LEVEL)))
     servers_cfg = config.get("servers", [])
     if not isinstance(servers_cfg, list):
         raise ConfigError("servers must be a list")
