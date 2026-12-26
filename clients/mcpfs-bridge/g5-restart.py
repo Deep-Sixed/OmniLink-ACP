@@ -137,11 +137,15 @@ def gate(run, fault):
         return wait(lambda: gateway.poll() is not None or all(answers()), 30) and gateway.poll() is None
 
     def stop(how):
-        """Stop the gateway. Returns when it no longer takes connections, and whether it ended."""
+        """Stop the gateway. Returns when each mount's listener stopped taking connections, and whether it
+        ended. On SIGTERM one listener can close seconds before the other."""
         gateways[-1].send_signal(how)
-        while any(answers()):
+        closed = {}
+        while len(closed) < 2:
+            for mount, up in zip(("static", "signed"), answers()):
+                if not up:
+                    closed.setdefault(mount, time.time())
             time.sleep(0.005)
-        closed = time.time()
         return closed, wait(lambda: gateways[-1].poll() is not None, 20) and gateways[-1].returncode in (0, -how)
     check("0: the test gateway starts", start(), (work / "gateway-0.log").read_text()[-500:])
     check("0: it listens on loopback only", g2.listening(gateways[0].pid) == {"0100007F"}, g2.listening(gateways[0].pid))
@@ -265,11 +269,12 @@ def gate(run, fault):
         caller.result()
         done = finish(slow + [job for _, job in jobs])
         refreshes.append(events("oauth.token_refreshed") - refreshed)
-        caught += [c for c in done if c.began < closed]
-        waited += [c for c in done if closed <= c.began]
-        down = [c for c in done if closed <= c.began < back]
+        caught += [c for c in done if c.began < closed[c.mount]]
+        waited += [c for c in done if closed[c.mount] <= c.began]
+        down = [c for c in done if closed[c.mount] <= c.began < back]
         print(f"     {how.name}: {len(done)} calls, {len(down)} begun while it was down, "
-              f"{sum(not c.ok for c in done if c.began < closed)} under way were cut off")
+              f"{sum(not c.ok for c in done if c.began < closed[c.mount])} under way were cut off, "
+              f"listeners closed {abs(closed['static'] - closed['signed']):.1f} s apart")
     check("2: control, the gateway stopped and started each time", all(ended) and all(up), (ended, up))
     for name, kind in (("static", "with a static token"), ("signed", "signed in with OAuth")):
         mine = [c for c in waited if c.mount == name]
