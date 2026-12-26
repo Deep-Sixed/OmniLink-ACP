@@ -201,12 +201,12 @@ async def test_contextbridges_error_text_is_shown_for_a_call_that_names_its_devi
     try:
         await delegate(w.runtime, w.bridge, 'alice', devices=('local', 'workstation'))
         async with w.client() as c:
-            with pytest.raises(ToolError, match="^This client is not authorized for device 'workstation'"):
+            with pytest.raises(ToolError, match='"message": "This client is not authorized for device .workstation.'):
                 await c.call_tool('cb__read_file', {'path': 'hello.txt', 'device': 'workstation'})
             with pytest.raises(ToolError) as named:
                 await c.call_tool('cb__read_file', {'path': 'missing.txt', 'device': 'local'})
-            assert str(named.value) == 'No such file: missing.txt'
-            with pytest.raises(ToolError, match='^Upstream returned a tool error$'):     # local, by default
+            assert _error(named.value) == {'code': 'UPSTREAM_TOOL_ERROR', 'message': 'No such file: missing.txt'}
+            with pytest.raises(ToolError, match='"message": "Upstream returned a tool error"}}$'):     # local, by default
                 await c.call_tool('cb__read_file', {'path': 'missing.txt'})
     finally:
         await close()
@@ -217,7 +217,7 @@ async def test_contextbridges_error_text_is_withheld_by_default(tmp_path):
     try:
         await delegate(w.runtime, w.bridge, 'alice', devices=('local',))
         async with w.client() as c:
-            with pytest.raises(ToolError, match='^Upstream returned a tool error$'):
+            with pytest.raises(ToolError, match='"message": "Upstream returned a tool error"}}$'):
                 await c.call_tool('cb__read_file', {'path': 'missing.txt', 'device': 'local'})
     finally:
         await close()
@@ -559,5 +559,35 @@ async def test_a_delegation_change_reaches_cached_listings_at_once(tmp_path):
         Delegations(w.runtime.store, w.runtime.registry.audit).revoke(delegation_id, 'administrator')
         async with w.client() as c:
             assert not [t for t in await c.list_tools() if t.name.startswith('cb__')]       # hidden at once
+    finally:
+        await close()
+
+
+def _error(exc: ToolError) -> dict:
+    return json.loads(str(exc))['error']
+
+
+async def test_an_unknown_device_is_a_coded_error_and_nothing_is_sent(tmp_path, monkeypatch):
+    """A device that does not exist, or is
+    not in the caller's delegation, is refused by OmniLink before anything reaches
+    ContextBridge. The caller is told so with a stable code, not the generic
+    "Upstream invocation failed", and the two cases read the same."""
+    ignoring_requested_devices(monkeypatch)
+    w, close = await start(tmp_path)
+    try:
+        await delegate(w.runtime, w.bridge, 'alice', devices=('local', 'workstation'))
+        async with w.client() as c:
+            before = len(w.audit())
+            for device in ('no-such-device', 'laptop'):          # unknown; known but not delegated
+                with pytest.raises(ToolError) as caught:
+                    await c.call_tool('cb__read_file', {'path': 'hello.txt', 'device': device})
+                error = _error(caught.value)
+                assert error['code'] == 'DEVICE_NOT_AVAILABLE'
+                assert 'nothing was sent' in error['message'] and device not in error['message']
+            assert len(w.audit()) == before                                  # ContextBridge saw nothing
+            # ContextBridge's own refusal reached it, and is a tool error, not a device error.
+            with pytest.raises(ToolError) as caught:
+                await c.call_tool('cb__read_file', {'path': 'hello.txt', 'device': 'workstation'})
+            assert _error(caught.value)['code'] == 'UPSTREAM_TOOL_ERROR'
     finally:
         await close()

@@ -37,6 +37,9 @@ def denied(principal, reason, target=None):
     return [('invoke.denied', principal, None, None, reason, target)]
 
 
+REFUSED = r'^\{"error": \{"code": "TOOL_NOT_PERMITTED", "message": "Tool is not permitted"\}\}$'
+
+
 @pytest.mark.parametrize('name, target', [
     ('mock__nothing', 'mock__nothing'),
     ('other__echo', 'other__echo'),
@@ -50,7 +53,7 @@ def denied(principal, reason, target=None):
 async def test_an_unknown_name_is_recorded_once(running, name, target):
     setup, runtime, url = running
     async with client(url, setup.carol) as c:
-        with pytest.raises(ToolError, match='^Tool is not permitted$'):
+        with pytest.raises(ToolError, match=REFUSED):
             await c.call_tool('omnilink_call', {'name': name, 'arguments': {'value': 'PAYLOAD'}})
     assert invocations(runtime) == denied('carol', 'unknown tool', target)
     async with client(url, setup.alice) as c:              # the same name, called directly
@@ -113,7 +116,7 @@ async def test_the_call_is_refused_even_if_it_cannot_be_recorded(running, monkey
         raise AuditUnavailable('disk full')
     async with client(url, setup.carol) as c, client(url, setup.alice) as alice:
         monkeypatch.setattr(runtime.registry.audit, 'record', broken)
-        with pytest.raises(ToolError, match='^Tool is not permitted$'):
+        with pytest.raises(ToolError, match=REFUSED):
             await c.call_tool('omnilink_call', {'name': 'mock__nothing'})
         with pytest.raises(ToolError, match='^Unknown tool: '):
             await alice.call_tool('mock__nothing', {})

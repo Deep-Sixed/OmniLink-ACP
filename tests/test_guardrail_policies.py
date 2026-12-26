@@ -235,7 +235,7 @@ async def test_redaction_applies_to_an_upstreams_tool_error_text(tmp_path):
     async with setup.runtime() as runtime:
         async with serve(build_front(runtime)) as url:
             async with client(url, setup.alice) as c:
-                with pytest.raises(ToolError, match=r"^Error calling tool 'fail': \[redacted\]$"):
+                with pytest.raises(ToolError, match=r'"message": "Error calling tool .fail.: \[redacted\]"}}$'):
                     await c.call_tool('mock__fail', {})
 
 
