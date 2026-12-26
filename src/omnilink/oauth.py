@@ -80,6 +80,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from . import client_metadata
 from .core.logins import Logins
 from .core.admins import scopes_for_role
 from .core.oauth import DASHBOARD_CLIENT, OAuthState, OAuthStateError
@@ -109,6 +110,13 @@ _METADATA_PATHS = ("/.well-known/oauth-authorization-server", "/.well-known/open
 class OAuthSettings:
     port: int
     redirect_hosts: tuple[str, ...] = ()
+    # Exact https redirect URIs a client may register, in normal form (``normal_redirect``),
+    # for a host not trusted as a whole (``--oauth-redirect-uri``).
+    redirect_uris: tuple[str, ...] = ()
+    # Hosts whose Client ID Metadata Documents OmniLink fetches, for clients whose
+    # client_id is such a document's URL (``--oauth-client-metadata-host``; see
+    # client_metadata). None: such clients are unknown, and the metadata says so.
+    client_metadata_hosts: tuple[str, ...] = ()
     access_seconds: int = 600
     refresh_seconds: int = 30 * 86400
     code_seconds: int = 60
@@ -212,23 +220,31 @@ def _loopback(host: str) -> bool:
         return False
 
 
-def check_redirect(uri: str, allowed_hosts: tuple[str, ...]) -> None:
-    """``https`` on an allowed host, or ``http`` on loopback; no credentials or fragment."""
+def normal_redirect(uri: str) -> str:
+    """``uri`` as registration sees it: in the normal form a client's metadata gets
+    (lower-case scheme and host, a ``/`` path when it has none), so that an exact
+    redirect URI compares equal however the operator or the client wrote it."""
+    return str(AnyUrl(uri))
+
+
+def check_redirect(uri: str, allowed_hosts: tuple[str, ...], allowed_uris: tuple[str, ...] = ()) -> None:
+    """``https`` on an allowed host or exactly an allowed URI, or ``http`` on loopback;
+    no credentials or fragment."""
     parts = urlsplit(uri)
     host = (parts.hostname or "").lower()
     if parts.username or parts.password or parts.fragment:
         raise RegistrationError("invalid_redirect_uri", "redirect URIs must not carry credentials or a fragment")
     if parts.scheme == "http" and _loopback(host):
         return
-    if parts.scheme == "https" and host in allowed_hosts:
+    if parts.scheme == "https" and (host in allowed_hosts or (allowed_uris and normal_redirect(uri) in allowed_uris)):
         return
     # Name the refused scheme and host (never the path or query) so an operator can tell which
     # of a client's redirect URIs needs --oauth-redirect-host, from the client's error or the log.
     shown = f"{parts.scheme[:16]}://{host[:253] if host else '<missing hostname>'}"
     _log.warning("OAuth registration refused redirect URI %s", shown)
     raise RegistrationError("invalid_redirect_uri",
-                            f"redirect URIs must be https on an allowed host, or http on loopback; "
-                            f"refused {shown}")
+                            f"redirect URIs must be https on an allowed host or an allowed URI, "
+                            f"or http on loopback; refused {shown}")
 
 
 class OmniLinkOAuth(OAuthProvider):
@@ -242,6 +258,9 @@ class OmniLinkOAuth(OAuthProvider):
             required_scopes=["mcp"])
         self.runtime = runtime
         self.settings = settings
+        self._documents = client_metadata.DocumentCache()
+        # Fetches for clients already kept, and for any other URL on a listed host.
+        self._known_fetches, self._new_fetches = client_metadata.FetchBudget(), client_metadata.FetchBudget()
         self._pending: dict[str, _Pending] = {}
 
     @property
@@ -261,10 +280,33 @@ class OmniLinkOAuth(OAuthProvider):
     # -- registration -----------------------------------------------------------------------------
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        if client_metadata.is_metadata_url(client_id, self.settings.client_metadata_hosts):
+            return await self._document_client(client_id)
         if not isinstance(client_id, str) or len(client_id) > 128:
             return None
         metadata = await asyncio.to_thread(self.state.get_client, client_id)
         return None if metadata is None else OAuthClientInformationFull.model_validate(metadata)
+
+    async def _document_client(self, url: str) -> OAuthClientInformationFull | None:
+        """The client a Client ID Metadata Document describes, fetched (or cached) and
+        kept as an OAuth client, so its grants and tokens refer to it as to any other."""
+        metadata = self._documents.get(url)
+        if metadata is None:
+            known = await asyncio.to_thread(self.state.get_client, url) is not None
+            if not (self._known_fetches if known else self._new_fetches).take():
+                return None
+            host = urlsplit(url).hostname
+            try:
+                raw = await client_metadata.fetch_document(url)
+                metadata = client_metadata.client_metadata(url, raw, " ".join(DATA_SCOPES))
+            except client_metadata.ClientMetadataError as exc:
+                _log.warning("OAuth client metadata document on %s refused: %s", host, exc)
+                await self._audit("oauth.client_metadata_refused", oauth_client=url, reason=str(exc))
+                return None
+            self._documents.put(url, metadata)
+        # Also on a cached document: registration may have evicted an unused client meanwhile.
+        await asyncio.to_thread(self.state.ensure_client, url, metadata, reason="metadata_document")
+        return OAuthClientInformationFull.model_validate(metadata)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         if client_info.token_endpoint_auth_method != "none" or client_info.client_secret:
@@ -274,7 +316,7 @@ class OmniLinkOAuth(OAuthProvider):
         if not uris:
             raise RegistrationError("invalid_redirect_uri", "at least one redirect URI is required")
         for uri in uris:
-            check_redirect(uri, self.settings.redirect_hosts)
+            check_redirect(uri, self.settings.redirect_hosts, self.settings.redirect_uris)
         metadata = client_info.model_dump(mode="json", exclude_none=True)
         try:
             await asyncio.to_thread(self.state.register_client, client_info.client_id, metadata)
@@ -354,6 +396,8 @@ class OmniLinkOAuth(OAuthProvider):
         metadata = build_metadata(AnyHttpUrl(self.settings.issuer), None, self.client_registration_options,
                                   self.revocation_options)
         metadata.token_endpoint_auth_methods_supported = ["none"]
+        if self.settings.client_metadata_hosts:
+            metadata.client_id_metadata_document_supported = True
         metadata.revocation_endpoint_auth_methods_supported = ["none"]
         handler = cors_middleware(MetadataHandler(metadata).handle, ["GET", "OPTIONS"])
         revoke = cors_middleware(self._revoke, ["POST", "OPTIONS"])
