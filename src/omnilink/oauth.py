@@ -83,7 +83,7 @@ from starlette.routing import Route
 from .core.logins import Logins
 from .core.admins import scopes_for_role
 from .core.oauth import DASHBOARD_CLIENT, OAuthState, OAuthStateError
-from .front import CoreProvider
+from .front import CoreProvider, RefusedCalls
 from .identifiers import PRINCIPAL_ID
 
 _log = logging.getLogger("omnilink.oauth")
@@ -821,7 +821,8 @@ def build_app(runtime: Any, settings: OAuthSettings, sessions: Any = None):
     dashboard = settings.dashboard_client()
     if dashboard is not None:
         OAuthState(runtime.store, runtime.registry.audit).ensure_client(DASHBOARD_CLIENT, dashboard)
-    server = FastMCP("OmniLink", auth=provider, providers=[CoreProvider(runtime)])
+    tools = CoreProvider(runtime)
+    server = FastMCP("OmniLink", auth=provider, providers=[tools], middleware=[RefusedCalls(tools)])
     # The A2A endpoints (4b-2): OAuth access tokens for <issuer>/a2a with scope a2a.
     from .a2a_front import routes as a2a_routes
     server._additional_http_routes.extend(a2a_routes(
@@ -857,7 +858,7 @@ async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls:
     """Serve the OAuth listener; ``tls`` is the listeners' TLS 1.3 context (5c-2), and
     ``settings.tls`` must say the same, so every URL it issues is https. ``guard`` is
     the process's connection admission (``listeners.ConnectionGuard``)."""
-    from .listeners import ConnectionGuard
+    from .listeners import ConnectionGuard, serve as serve_listener
     from .tls import uvicorn_tls
     if bool(tls) != settings.tls:
         raise ValueError("the OAuth settings and the listener disagree about TLS")
@@ -868,15 +869,7 @@ async def serve(runtime: Any, settings: OAuthSettings, sock: socket.socket, tls:
     guard = guard if guard is not None else ConnectionGuard.for_process()
     config = uvicorn.Config(wrapped, host=LOOPBACK, log_level="warning", lifespan="on", access_log=False,
                             **guard.options(uvicorn_tls(tls)))
-    server = uvicorn.Server(config)
-    running = asyncio.create_task(server.serve(sockets=[sock]))
     try:
-        await asyncio.shield(running)
-    except asyncio.CancelledError:
-        # Shut down through the server (its lifespan closes the MCP sessions) rather
-        # than cancelling it mid-lifespan.
-        server.should_exit = True
-        await asyncio.wait({running}, timeout=10)
-        raise
+        await serve_listener(config, guard, [sock])
     finally:
         sock.close()

@@ -116,6 +116,15 @@ def _hidden(page: str, name: str) -> str:
     return re.search(rf'name="{name}" value="([^"]*)"', page).group(1)
 
 
+def without_random_values(page: str) -> str:
+    """The consent page minus its request id, form token and client id. They are random,
+    so now and then one contains a short name such as 'bob' that a test checks is absent."""
+    page, tokens = re.subn(r'(name="(?:request|form_token)" value=")[^"]+"', r'\1"', page)
+    page, clients = re.subn(r'(OAuth client: <code>)[^<]+', r'\1', page)
+    assert (tokens, clients) == (2, 1), page
+    return page
+
+
 async def consent(w, client_id, challenge, *, principal='alice', admin='root', passphrase=PASS, code=None,
                   action='approve', origin=None):
     response = await authorize(w, client_id, challenge)
@@ -775,8 +784,12 @@ def test_set_admin_login_reads_the_passphrase_from_stdin_and_prints_the_seed_onc
     (['--oauth-port', '{free}', '--oauth-redirect-host', 'https://x'], 'DNS host name'),
 ])
 def test_the_cli_validates_the_oauth_options(tmp_path, args, message):
-    data = free_port()
-    args = [a.format(data=data, free=free_port()) for a in args]
+    # The administrator listener takes the port after the data port: a "free" port that
+    # is either of them is refused as a clash, before the option this test checks.
+    data = free = free_port()
+    while free in (data, data + 1):
+        free = free_port()
+    args = [a.format(data=data, free=free) for a in args]
     config = tmp_path / 'g.json'
     config.write_text('{"servers": [], "clients": []}')
     done = subprocess.run([sys.executable, '-m', 'omnilink.cli', '--config', str(config), '--port', str(data),

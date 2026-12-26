@@ -12,17 +12,20 @@ How an MCP upstream is stored in the registry:
   ``command``, ``args``, ``env``, ``pass_env`` and ``cwd``);
 - ``credential_ref``: the canonical JSON of the ``credential`` reference (an
   environment variable or file name, never a secret value);
-- ``flags``: approval flags, currently ``allow_private``.
+- ``flags``: approval flags: ``allow_private``, ``tls`` and ``error_text``.
 
 All three are material: changing any of them is a new upstream revision, which
 suspends the grants bound to it (invariant 1).
 
 Outcomes: a refused destination, a missing credential or a missing ``pass_env``
 variable is raised before any connection, so it is ``NotSent``. An MCP tool
-error is a failure with protocol status ``mcp/tool_error`` and the tool's own text as
-its message (``tool_error_text``), which the post-invoke guardrails see like any
-result. A ContextBridge call that names no device keeps an empty message, because
-its answer can be about devices the delegation does not show. Anything else after
+error is a failure with protocol status ``mcp/tool_error``. Its message is the tool's
+own text (``tool_error_text``), which the post-invoke guardrails see like any result,
+only where ``shows_error_text`` allows it: an upstream that is given a credential can
+quote it in a diagnostic, so its text is withheld unless the operator sets
+``error_text: true``. A ContextBridge call that names no device always keeps an empty
+message, because its answer can be about devices the delegation does not show. Anything
+else after
 the session started is left to the dispatcher, which classifies it as uncertain.
 """
 from __future__ import annotations
@@ -51,9 +54,9 @@ class ServerConfigError(ValueError):
 # a misspelled or unsupported key, above all a credential one, must never be dropped
 # silently, leaving the operator believing a setting is in force.
 SERVER_FIELDS = {"http": frozenset({"namespace", "transport", "url", "credential", "credential_mode", "catalogue",
-                                    "allow_private", "tls"}),
+                                    "allow_private", "tls", "error_text"}),
                  "stdio": frozenset({"namespace", "transport", "command", "args", "env", "pass_env", "cwd",
-                                     "sandbox"})}
+                                     "sandbox", "error_text"})}
 
 
 def _known_fields(server: dict, kind: str) -> None:
@@ -103,6 +106,7 @@ def parse_server(server: Any) -> tuple[str, dict, str | None, dict]:
         parse_entry_allow_private(server, flags, ServerConfigError)
         parse_upstream_tls(server, flags, ServerConfigError)
         _known_fields(server, "http")
+        parse_error_text(server, flags, ServerConfigError)
     elif kind == "stdio":
         if "tls" in server:
             raise ServerConfigError("tls applies to http servers only")
@@ -132,9 +136,36 @@ def parse_server(server: Any) -> tuple[str, dict, str | None, dict]:
             destination["sandbox"] = sandbox.to_json()
         _known_fields(server, "stdio")
         _stdio(destination)          # validates now, as Phase 2b did at start-up
+        parse_error_text(server, flags, ServerConfigError)
     else:
         raise ServerConfigError("Unsupported transport")
     return namespace, destination, credential_ref, flags
+
+
+def parse_error_text(entry: dict, flags: dict, error: type[Exception]) -> None:
+    """Parse an entry's optional ``error_text`` into ``flags`` (stored only when given, so
+    an upstream registered before this setting keeps its revision)."""
+    if "error_text" in entry:
+        if not isinstance(entry["error_text"], bool):
+            raise error("error_text must be true or false")
+        flags["error_text"] = entry["error_text"]
+
+
+def carries_credential(destination: dict, credential_ref: str | None) -> bool:
+    """Whether calls to this upstream are given something secret: a shared credential, a
+    principal's own or a delegation's token, a URL query (which can hold a key), or a
+    stdio process's configured environment."""
+    return bool(credential_ref is not None or destination.get("transport") == "contextbridge"
+                or destination.get("credential_mode") == "principal"
+                or "?" in (destination.get("url") or "")
+                or destination.get("env") or destination.get("pass_env"))
+
+
+def shows_error_text(destination: dict, credential_ref: str | None, flags: dict) -> bool:
+    """Whether this upstream's own tool error text may reach callers: the operator's
+    ``error_text`` when set, otherwise only for an upstream given no credential."""
+    chosen = flags.get("error_text")
+    return chosen if isinstance(chosen, bool) else not carries_credential(destination, credential_ref)
 
 
 def _stdio(destination: dict) -> StdioAdapter:
@@ -249,20 +280,20 @@ class MCPAdapter(Adapter):
 
     async def _delegated(self, request: Request) -> tuple[Transport, tuple[str, ...] | None]:
         """The transport for one ContextBridge call (4e): the caller's own delegation,
-        made for this upstream revision, naming the device the final arguments name;
+        made for this upstream revision, covering every device the final arguments name;
         its access token, refreshed if due. NotSent otherwise: nothing reaches
         ContextBridge. Also returns the delegation's devices when the call names no
         device, so its result is filtered to them (``filter_device_listing``)."""
-        from .contextbridge import DelegationError, device_of, names_no_device
+        from .contextbridge import DelegationError, device_of, device_parameters
         target = request.target
         if self.delegations is None:
             raise NotSent(ProtocolStatus("mcp", "delegation_unavailable"))
         delegation = await asyncio.to_thread(self.delegations.active, request.principal_id, target.upstream_id)
         if delegation is None or delegation.upstream_revision != target.upstream_revision:
             raise NotSent(ProtocolStatus("mcp", "delegation_unavailable"))
-        no_device = names_no_device(request.arguments, request.input_schema)
-        if not no_device:
-            device = device_of(request.arguments)
+        parameters = device_parameters(request.arguments, request.input_schema)
+        for parameter in parameters:         # a copy names two devices: each is checked
+            device = device_of(request.arguments, parameter)
             if device is None or device not in delegation.devices:
                 raise NotSent(ProtocolStatus("mcp", "device_not_delegated"))
         allow_private = private_networks(target.flags)
@@ -277,7 +308,7 @@ class MCPAdapter(Adapter):
                                 UpstreamTLS.from_flags(target.flags))
         if self.cleanup_timeout is not None:
             object.__setattr__(transport, "cleanup_timeout", self.cleanup_timeout)
-        return transport, (tuple(delegation.devices) if no_device else None)
+        return transport, (None if parameters else tuple(delegation.devices))
 
     async def _own_credential(self, request: Request) -> Transport:
         """The transport for one call to a principal-mode upstream: the caller's own
@@ -345,12 +376,15 @@ class MCPAdapter(Adapter):
             raise
         self._calls.pop(request.request_id, None)
         if result.isError:
-            # The tool's own text is passed on, as its results are; the post-invoke
-            # guardrails cover both. A ContextBridge call that does not name its device
-            # can be answered about devices the delegation does not show (6b), so its
-            # text is withheld.
-            from .contextbridge import names_device
-            shown = not delegated or names_device(request.arguments)
+            # The tool's own text is passed on (and the post-invoke guardrails see it)
+            # only where the upstream's settings allow it: it can quote a credential the
+            # upstream was given. A ContextBridge call that does not name its devices can
+            # be answered about devices the delegation does not show (6b), so its text
+            # is withheld whatever the setting.
+            from .contextbridge import names_devices
+            target = request.target
+            shown = shows_error_text(target.destination, target.credential_ref, target.flags) \
+                and (not delegated or names_devices(request.arguments, request.input_schema))
             return Result.failed(ProtocolStatus("mcp", "tool_error",
                                                 tool_error_text(result.content) if shown else ""))
         value: dict[str, Any] = {"content": [c.model_dump(mode="json", by_alias=True, exclude_none=True)

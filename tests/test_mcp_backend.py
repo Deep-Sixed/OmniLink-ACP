@@ -18,7 +18,7 @@ from omnilink.core.model import canonical_json
 from omnilink.core.policy import Evaluator
 from omnilink.core.registry import Registry
 from omnilink.core.store import Store, StoreError
-from omnilink.mcp_backend import MCPAdapter, ServerConfigError, descriptor, parse_server
+from omnilink.mcp_backend import MCPAdapter, ServerConfigError, descriptor, parse_server, shows_error_text
 from omnilink.upstream import UpstreamError
 
 MOCK = str(Path(__file__).with_name('mock_upstream.py'))
@@ -87,6 +87,7 @@ def test_servers_are_stored_as_destination_credential_reference_and_flags():
     # The more specific messages still come first.
     ({'namespace': 'x', 'transport': 'stdio', 'command': '/bin/true', 'tls': {}}, 'tls applies to http'),
     ({'namespace': 'x', 'transport': 'stdio', 'command': '/bin/true', 'catalogue': '/x'}, 'http servers only'),
+    ({'namespace': 'x', 'transport': 'http', 'url': 'https://x.example', 'error_text': 'yes'}, 'error_text'),
 ])
 def test_invalid_servers_are_refused(server, message):
     with pytest.raises((ServerConfigError, UpstreamError), match=message):
@@ -96,11 +97,11 @@ def test_invalid_servers_are_refused(server, message):
 def test_every_documented_server_field_is_accepted():
     from omnilink.mcp_backend import SERVER_FIELDS
     http = {'namespace': 'x', 'transport': 'http', 'url': 'https://x.example', 'credential_mode': 'principal',
-            'catalogue': '/etc/x.json', 'allow_private': [], 'tls': {}}
+            'catalogue': '/etc/x.json', 'allow_private': [], 'tls': {}, 'error_text': False}
     assert set(http) | {'credential'} == SERVER_FIELDS['http']
     parse_server(http)
     stdio = {'namespace': 'x', 'transport': 'stdio', 'command': '/bin/true', 'args': [], 'env': {}, 'pass_env': [],
-             'cwd': '/', 'sandbox': False}
+             'cwd': '/', 'sandbox': False, 'error_text': True}
     assert set(stdio) == SERVER_FIELDS['stdio']
     parse_server(stdio)
 
@@ -145,6 +146,39 @@ async def test_tool_errors_keep_their_status_and_pass_on_their_text(world):
     assert result.status == Status.FAILED
     assert (result.error.protocol, result.error.code, result.error.message) == \
         ('mcp', 'tool_error', "Error calling tool 'fail': mock failure")
+
+
+STDIO = {'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}
+HTTP = {'transport': 'http', 'url': 'https://x.example/mcp'}
+
+
+@pytest.mark.parametrize('server, shown', [
+    (HTTP, True), (STDIO, True),
+    ({**HTTP, 'credential': {'env': 'X_TOKEN'}}, False),
+    ({**HTTP, 'credential_mode': 'principal', 'catalogue': '/c.json'}, False),
+    ({**HTTP, 'url': 'https://x.example/mcp?key=abc'}, False),
+    ({**STDIO, 'env': {'API_KEY': 'abc'}}, False),
+    ({**STDIO, 'pass_env': ['API_KEY']}, False),
+])
+def test_only_an_upstream_given_no_credential_shows_its_error_text_by_default(server, shown):
+    _, destination, ref, flags = parse_server({'namespace': 'x', **server})
+    assert 'error_text' not in flags                       # an existing upstream keeps its revision
+    assert shows_error_text(destination, ref, flags) is shown
+    for chosen in (True, False):
+        _, destination, ref, flags = parse_server({'namespace': 'x', **server, 'error_text': chosen})
+        assert flags['error_text'] is chosen and shows_error_text(destination, ref, flags) is chosen
+
+
+@pytest.mark.parametrize('extra, message', [
+    ({}, ''), ({'error_text': True}, "Error calling tool 'fail': mock failure")])
+async def test_the_error_text_of_an_upstream_given_a_credential_is_withheld_unless_allowed(tmp_path, extra, message):
+    w = World(tmp_path / 'omnilink.db')
+    try:
+        await sync(w.reg, config(allow_alice=('mcp:mock/fail',), env={'PROBE': 'secret-value'}, **extra), w.adapter)
+        result = await w.dispatcher.call('alice', 'mcp:mock/fail', {})
+        assert (result.status, result.error.code, result.error.message) == (Status.FAILED, 'tool_error', message)
+    finally:
+        w.store.close()
 
 
 async def test_a_tool_errors_text_is_its_text_blocks_bounded_by_the_core(world, monkeypatch):

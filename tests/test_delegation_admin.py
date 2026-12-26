@@ -789,6 +789,7 @@ async def test_the_link_form_offers_the_desktop_and_browser_scopes_unticked(tmp_
                 'browser:observe', 'browser:act'} <= set(offered)
         assert not ADMINISTRATIVE & set(offered)                  # first requested offline only
         assert [s for s, ticked in offered.items() if ticked] == ['computer:read']
+        assert await c.page.locator('#link-scopes-unknown').count() == 0               # a first link holds nothing
         await c.page.fill('#link-devices', 'local')
         # The pinned ContextBridge knows these two; it refuses to register a scope it does not know.
         for scope in ('desktop:app_capture', 'desktop:lock'):
@@ -815,6 +816,7 @@ async def test_a_relink_from_the_dashboard_keeps_a_scope_the_form_does_not_list(
         offered = await _open_link_form(c)
         assert sorted(s for s, ticked in offered.items() if ticked) == held       # all it holds, and nothing new
         assert ADMINISTRATIVE & set(offered) == {'logs:read'}
+        assert await c.page.locator('#link-scopes-unknown').count() == 0
         address, requested = await _submit_link_form(c)
         assert requested == held
         page = await w.bridge.approve(address, scopes=held)
@@ -826,6 +828,18 @@ async def test_a_relink_from_the_dashboard_keeps_a_scope_the_form_does_not_list(
         await c.page.uncheck('#link-form input[value="logs:read"]')
         _, requested = await _submit_link_form(c)
         assert requested == ['computer:read', 'desktop:lock']
+
+        # Its token file damaged, what it holds is unknown: the form says so instead of dropping it silently.
+        active = w.runtime.store.query_one("SELECT token_file FROM delegations WHERE state = 'active'")
+        Path(active['token_file']).write_text('damaged')
+        await c.go('overview')
+        await c.go('delegations')
+        assert await c.page.get_attribute(_row('cb', 'alice'), 'data-state') == 'broken'
+        offered = await _open_link_form(c)
+        assert [s for s, ticked in offered.items() if ticked] == ['computer:read']
+        warning = await c.page.inner_text('#link-scopes-unknown')
+        assert 'cannot tell which scopes' in warning and 'omnilink-admin delegate --scope' in warning
+        assert not [m for m in c.messages if 'pageerror' in m]
 
 
 @browser_test
