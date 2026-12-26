@@ -57,6 +57,11 @@ vault and cross-SDK tests on GitHub-hosted Ubuntu machines. It includes the
 system dependencies and test commands for each group. The OpenBao helpers
 under `deploy/` support integration tests and use example addresses.
 
+`omnilink-admin backup` also copies the active per-client credentials and ContextBridge
+delegation tokens beside the backup, in `0700` directories, and `omnilink-admin restore`
+puts them back. Keep a backup where only the service user can read it. Vault logins are
+not copied; both commands say how many there are.
+
 See the [collaboration contracts](docs/agent-collaboration-contracts.md)
 for the versioned JSON schemas. This project is alpha software.
 
