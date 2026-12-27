@@ -79,8 +79,8 @@ class Approvals:
     def _load_key(self) -> bytes:
         """This database's MAC key: 32 random bytes in a 0600 file of this user, made once.
 
-        The key is never in a database backup (registry backups hold no secrets, and the
-        key with a stored MAC would allow guessing a value offline). So a database
+        The key is never in a database backup (a backup copies only the active credentials
+        and delegation tokens beside it, and the key with a stored MAC would allow guessing a value offline). So a database
         restored to a new path, or one whose key file was lost, gets a new key here, and
         every write still pending or approved was bound under the old one and can never
         match: those entries are expired, with an audit record, so the queue shows the
