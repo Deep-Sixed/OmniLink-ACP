@@ -44,6 +44,13 @@ credentials, a ContextBridge delegation, a URL query, or stdio `env` or `pass_en
 Set `"error_text": true` to show it (redact guardrails still apply), or `false` to
 withhold it from an upstream whose arguments or files hold a secret.
 
+## MCP versions
+
+OmniLink speaks MCP up to 2025-11-25, which has sessions, and 2026-07-28, which has none.
+It negotiates with its client and with each upstream separately, so clients and upstreams
+of different versions work together. See [MCP versions](docs/mcp-versions.md) for the
+details, the limits and what is planned.
+
 ## Shell access with MCPFS
 
 On Linux, agents and scripts can use [MCPFS](clients/mcpfs-bridge/README.md)

@@ -21,10 +21,10 @@ from fastmcp.exceptions import ToolError
 
 from omnilink.contextbridge import ContextBridgeOAuth, pkce
 
-from contextbridge_fixture import PASSPHRASE
+from contextbridge_fixture import PASSPHRASE, needs_contextbridge, program
 from test_contextbridge import delegate, start
 
-pytest.importorskip('contextbridge')
+pytestmark = needs_contextbridge
 REDIRECT = 'http://127.0.0.1:9/callback'          # never contacted: the code is read from the redirect itself
 
 
@@ -112,13 +112,10 @@ async def _restart(bridge, *, remote: bool):
         await bridge.start()
         return
     import os
-    import shutil
     import subprocess
-    import sys
-    executable = shutil.which('contextbridge-computer', path=os.path.dirname(sys.executable))
     env = {k: v for k, v in os.environ.items() if not k.startswith('CONTEXTBRIDGE')}
     env['CONTEXTBRIDGE_COMPUTER_TOKEN'] = bridge.token
-    bridge.process = subprocess.Popen([executable, '--config', str(bridge.config)], env=env,
+    bridge.process = subprocess.Popen([program('contextbridge-computer'), '--config', str(bridge.config)], env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(300):                                     # only the local listener comes up
         try:

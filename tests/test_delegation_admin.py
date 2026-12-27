@@ -8,10 +8,7 @@ that viewers act on nothing and that no response carries a secret."""
 import asyncio
 import contextlib
 import json
-import os
-import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -25,11 +22,12 @@ from omnilink.management import Endpoints, Management
 from omnilink.oauth import OAuthSettings
 
 from conftest import free_port
+from contextbridge_fixture import needs_contextbridge, program
 from test_contextbridge import start
 from test_cutover import direct_client, read_directly
 from test_oauth import listening
 
-pytest.importorskip('contextbridge')
+pytestmark = needs_contextbridge
 
 
 def _auth(token):
@@ -83,8 +81,7 @@ class Console:
 
     def revoke_in_contextbridge(self, client_id):
         """The owner revokes one client in ContextBridge (its own admin command)."""
-        executable = shutil.which('contextbridge-admin', path=os.path.dirname(sys.executable))
-        subprocess.run([executable, '--config', str(self.w.bridge.config), 'oauth-revoke', client_id],
+        subprocess.run([program('contextbridge-admin'), '--config', str(self.w.bridge.config), 'oauth-revoke', client_id],
                        check=True, capture_output=True, timeout=60)
 
 

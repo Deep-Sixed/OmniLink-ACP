@@ -28,6 +28,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - run: python -m pip install '.[test,browser]'
+      - name: MCP 2025-11-25 peers and ContextBridge (an environment of their own)
+        run: |
+          python -m venv "$RUNNER_TEMP/legacy"
+          "$RUNNER_TEMP/legacy/bin/python" -m pip install -r tests/contextbridge-requirements.txt
+          echo "OMNILINK_LEGACY_PYTHON=$RUNNER_TEMP/legacy/bin/python" >> "$GITHUB_ENV"
       - name: Hosted runner setup (bubblewrap, user namespaces, browser libraries)
         if: runner.environment == 'github-hosted'
         run: |
@@ -78,8 +83,28 @@ jobs:
             tests/test_vault_dashboard.py
         env:
           OMNILINK_REQUIRE_BROWSER: '1'     # the dashboard's browser tests must run, never skip
+          OMNILINK_REQUIRE_LEGACY: '1'      # the ContextBridge tests must run
           OMNILINK_REQUIRE_SANDBOX: '1'     # the plugin and stdio sandbox tests (6a.1) must run
           OMNILINK_REQUIRE_VAULT: '1'       # vault dashboard tests against both backends must run
+      # The other steps use 2025-11-25 clients and 2026-07-28 upstreams, and
+      # test_protocol_versions.py every combination. This repeats the tests of the client
+      # side and of the adapter with the generations the other way round.
+      - name: Repeat with 2026-07-28 clients and 2025-11-25 upstreams
+        run: |
+          python -m pytest -q \
+            tests/test_auth.py \
+            tests/test_cancellation_audit.py \
+            tests/test_data_listener.py \
+            tests/test_front.py \
+            tests/test_gateway.py \
+            tests/test_mcp_backend.py \
+            tests/test_mcpfs_bridge.py \
+            tests/test_oauth.py \
+            tests/test_optimization.py \
+            tests/test_sessions.py
+        env:
+          OMNILINK_TEST_CLIENT: '2026-07-28'
+          OMNILINK_TEST_UPSTREAM: legacy
 
   test-core:
     name: test-core (${{ matrix.python }})
@@ -100,6 +125,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - run: python -m pip install '.[test]' build
+      - name: MCP 2025-11-25 peers and ContextBridge (an environment of their own)
+        run: |
+          python -m venv "$RUNNER_TEMP/legacy"
+          "$RUNNER_TEMP/legacy/bin/python" -m pip install -r tests/contextbridge-requirements.txt
+          echo "OMNILINK_LEGACY_PYTHON=$RUNNER_TEMP/legacy/bin/python" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -167,5 +197,6 @@ jobs:
         env:
           OMNILINK_REQUIRE_BROWSER: '1'
           OMNILINK_REQUIRE_INTEROP: '1'
+          OMNILINK_REQUIRE_LEGACY: '1'
           OMNILINK_REQUIRE_SANDBOX: '1'
           OMNILINK_REQUIRE_VAULT: '1'

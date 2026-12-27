@@ -1,0 +1,7 @@
+# The real ContextBridge that the delegation tests run (test only; OmniLink never imports it),
+# pinned to one commit and used unchanged. It needs FastMCP 3 and version 1 of the MCP SDK, so
+# it has an environment of its own. The cross-version tests use the same environment for real
+# clients and servers of MCP 2025-11-25 (tests/peers.py).
+contextbridge @ git+https://github.com/Deep-Sixed/contextbridge@f35cf351f273d1d8d46e473179e8cc8a228f9ee1
+fastmcp==3.4.11
+mcp==1.30.0

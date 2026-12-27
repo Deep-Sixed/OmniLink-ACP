@@ -103,7 +103,7 @@ async def test_a_sandboxed_upstream_works_and_sees_only_what_it_was_given(tmp_pa
         assert {t.name for t in await adapter.discover()} >= {'probe', 'spawn'}
         result = await adapter.invoke('probe', {'secret': str(secret), 'readonly': str(readonly / 'x'),
                                                 'writable': str(writable / 'x'), 'port': port})
-        report = result.structuredContent
+        report = result.structured_content
         assert report['uid'] == 65534 and report['pid'] < 10           # its own user and PID namespace
         assert report['secret'] is False                                # the home directory is not in view
         assert report['readonly'] is False and report['writable'] is True
@@ -113,7 +113,7 @@ async def test_a_sandboxed_upstream_works_and_sees_only_what_it_was_given(tmp_pa
                                     sandbox=StdioSandbox(network=True, read=python_paths()))
         result = await with_network.invoke('probe', {'secret': str(secret), 'readonly': '/usr/x',
                                                      'writable': '/usr/x', 'port': port})
-        assert result.structuredContent['network'] is True
+        assert result.structured_content['network'] is True
     finally:
         listener.close()
         secret.unlink()
@@ -124,7 +124,7 @@ async def test_descendants_die_with_the_session_whatever_session_they_moved_to(t
     heartbeat = tmp_path / 'heartbeat'
     adapter = StdioAdapter(sys.executable, (PROBE,), cwd=str(tmp_path),
                            sandbox=StdioSandbox(read=python_paths(), write=(str(tmp_path),)))
-    assert (await adapter.invoke('spawn', {'heartbeat': str(heartbeat)})).structuredContent is not None
+    assert (await adapter.invoke('spawn', {'heartbeat': str(heartbeat)})).structured_content is not None
     for _ in range(50):
         if heartbeat.exists():
             break

@@ -9,11 +9,11 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from mcp.shared.exceptions import McpError
-from mcp.types import Tool, ClientNotification, CancelledNotification, CancelledNotificationParams
+from mcp.types import Tool
 
 from omnilink.auth import ClientRegistry, RegistryTokenVerifier, hash_token, new_token
 from omnilink.gateway import Grants, Upstream, build_gateway
@@ -25,17 +25,17 @@ class StdioAdapter(_StdioAdapter):
     """Phase 2b's behaviour, outside the 5c-3a sandbox (tests/test_stdio_sandbox.py covers it)."""
     sandbox: object = None
 
-from conftest import client, free_port, registry_for, serve
+from conftest import CLIENT_VERSION, RawMCP, client, free_port, registry_for, serve, UPSTREAM_PYTHON
 
 MOCK = str(Path(__file__).with_name('mock_upstream.py'))
 
 @pytest.fixture(params=['stdio', 'http'])
 async def adapter(request):
     if request.param == 'stdio':
-        yield StdioAdapter(sys.executable, (MOCK,))
+        yield StdioAdapter(UPSTREAM_PYTHON, (MOCK,))
         return
     port = free_port()
-    process = subprocess.Popen([sys.executable, MOCK, str(port)], stdout=subprocess.DEVNULL,
+    process = subprocess.Popen([UPSTREAM_PYTHON, MOCK, str(port)], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
     transport = HTTPAdapter(f'http://127.0.0.1:{port}/mcp', allow_private=('127.0.0.1',))
     try:
@@ -102,23 +102,27 @@ async def test_default_deny_and_revocation(adapter, tmp_path):
 async def test_error_and_cancellation(adapter, tmp_path):
     gateway, tokens = await gateway_for([Upstream('mock', adapter)],
                                         {'alice': {'mcp:mock/fail', 'mcp:mock/wait', 'mcp:mock/echo'}})
-    async with serve(gateway) as url, client(url, tokens['alice']) as c:
+    async with serve(gateway) as url, client(url, tokens['alice']) as c, httpx.AsyncClient(timeout=30) as http:
         with pytest.raises(ToolError):
             await c.call_tool('mock__fail', {})
         marker = tmp_path / 'execution'
-        request_id = c.session._request_id
-        task = asyncio.create_task(c.call_tool('mock__wait', {'marker': str(marker)}))
+        raw = RawMCP(url, tokens['alice'], CLIENT_VERSION)
+        if not raw.modern:
+            await raw.open(http)
+        call = {'name': 'mock__wait', 'arguments': {'marker': str(marker)}}
+        task = asyncio.create_task(raw.post(http, 'tools/call', call, 7))
         try:
             async with asyncio.timeout(10):
                 while not marker.with_suffix('.started').exists():
                     await asyncio.sleep(.02)
             pid = int(marker.with_suffix('.started').read_text())
-            await c.session.send_notification(ClientNotification(
-                CancelledNotification(params=CancelledNotificationParams(requestId=request_id))))
-            # The caller receives a cancellation response, not a timeout or a result.
-            with pytest.raises(McpError, match='Request cancelled'):
+            if raw.modern:
+                task.cancel()             # closing the response stream is the cancellation
+            else:
+                await raw.post(http, 'notifications/cancelled', {'requestId': 7})
+                # The caller receives a cancellation response, not a timeout or a result.
                 async with asyncio.timeout(10):
-                    await task
+                    assert raw.answer(await task)['error']['message'] == 'Request cancelled'
             async with asyncio.timeout(10):
                 while not marker.with_suffix('.cancelled').exists():
                     await asyncio.sleep(.02)
@@ -152,7 +156,7 @@ BOUND = .2
 TOLERANCE = 2.0  # scheduling slack on loaded CI runners
 
 def staged_adapter(hang: str):
-    """Fake adapter whose named stage ('notify', 'ping', 'exit' or 'none') never returns."""
+    """Fake adapter whose named stage ('ping', 'exit' or 'none') never returns."""
     started = asyncio.Event()
 
     async def stage(name):
@@ -160,13 +164,11 @@ def staged_adapter(hang: str):
             await asyncio.Event().wait()
 
     class Session:
-        _request_id = 7
-        async def send_notification(self, notification):
-            await stage('notify')
         async def send_ping(self):
             await stage('ping')
 
     class FakeClient:
+        protocol_version = '2025-11-25'
         session = Session()
         async def __aenter__(self):
             return self
@@ -186,7 +188,7 @@ def staged_adapter(hang: str):
     return Staged(), started
 
 @pytest.mark.parametrize('hang, warning', [
-    ('notify', 'unconfirmed'), ('ping', 'unconfirmed'), ('exit', 'close')])
+    ('ping', 'unconfirmed'), ('exit', 'close')])
 async def test_cancellation_cleanup_stage_is_bounded(hang, warning, caplog):
     adapter, started = staged_adapter(hang)
     task = asyncio.create_task(adapter.invoke('wait', {'block': True}))
@@ -247,7 +249,7 @@ async def test_cli_mcp_endpoint(tmp_path):
     config = tmp_path / 'gateway.json'
     config.write_text(json.dumps({
         'servers': [{'namespace': 'mock', 'transport': 'stdio', 'sandbox': False,
-                     'command': sys.executable, 'args': [MOCK]}],
+                     'command': UPSTREAM_PYTHON, 'args': [MOCK]}],
         'clients': [{'id': 'alice', 'token_sha256': hash_token(token),
                      'allow': ['mcp:mock/echo']}]}))
     process = subprocess.Popen([sys.executable, '-m', 'omnilink.cli', '--config', str(config),
@@ -325,7 +327,7 @@ async def test_stubborn_stdio_child_is_killed_and_reaped(bound, tmp_path, caplog
             os.kill(pid, 9)
 
 def raising_adapter(fail: str):
-    """Fake adapter whose named stage ('notify', 'ping' or 'exit') raises."""
+    """Fake adapter whose named stage ('ping' or 'exit') raises."""
     started = asyncio.Event()
 
     async def stage(name):
@@ -333,13 +335,11 @@ def raising_adapter(fail: str):
             raise ConnectionError('upstream detail that must not be logged')
 
     class Session:
-        _request_id = 7
-        async def send_notification(self, notification):
-            await stage('notify')
         async def send_ping(self):
             await stage('ping')
 
     class FakeClient:
+        protocol_version = '2025-11-25'
         session = Session()
         async def __aenter__(self):
             return self
@@ -358,7 +358,7 @@ def raising_adapter(fail: str):
 
     return Raising(), started
 
-@pytest.mark.parametrize('fail', ['notify', 'ping', 'exit'])
+@pytest.mark.parametrize('fail', ['ping', 'exit'])
 async def test_cleanup_exception_does_not_replace_cancellation(fail, caplog):
     adapter, started = raising_adapter(fail)
     task = asyncio.create_task(adapter.invoke('wait', {'block': True}))
@@ -384,11 +384,8 @@ async def test_deadline_detected_when_sdk_suppresses_cancellation(caplog):
     import contextlib
     import anyio
 
-    class Session:
-        _request_id = 7
-
     class SuppressingClient:
-        session = Session()
+        protocol_version = '2025-11-25'
         _disconnect_timeout = None
         async def __aenter__(self):
             return self

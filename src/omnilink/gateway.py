@@ -7,8 +7,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.dependencies import get_access_token
-from fastmcp.tools import Tool
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import Tool, ToolResult
 from pydantic import PrivateAttr
 
 from .capabilities import NAMESPACE, capability_id
@@ -54,9 +53,9 @@ class RoutedTool(Tool):
             result = await self._transport.invoke(self._original, arguments)
         except Exception as exc:
             raise ToolError("Upstream invocation failed") from exc
-        if result.isError:
+        if result.is_error:
             raise ToolError("Upstream returned a tool error")
-        return ToolResult(content=result.content, structured_content=result.structuredContent)
+        return ToolResult(content=result.content, structured_content=result.structured_content)
 
 
 async def build_gateway(upstreams: list[Upstream], policy: Policy | None = None,
@@ -80,7 +79,7 @@ async def build_gateway(upstreams: list[Upstream], policy: Policy | None = None,
             capability = capability_id("mcp", upstream.namespace, tool.name)
             routed = RoutedTool(
                 name=name, description=tool.description,
-                parameters=tool.inputSchema, output_schema=tool.outputSchema,
+                parameters=tool.input_schema, output_schema=tool.output_schema,
                 annotations=tool.annotations,
                 auth=lambda ctx, c=capability: policy.allows(
                     ctx.token.client_id if ctx.token is not None else None, c))

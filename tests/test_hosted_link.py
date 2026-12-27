@@ -18,10 +18,11 @@ from omnilink.contextbridge import (CALLBACK_PATH, DelegationError, LinkRequests
 from omnilink.oauth import OAuthSettings
 
 from conftest import free_port
+from contextbridge_fixture import contextbridge, needs_contextbridge
 from test_contextbridge import READ, start
 from test_oauth import listening
 
-pytest.importorskip('contextbridge')
+pytestmark = needs_contextbridge
 
 
 async def hosted(tmp_path):
@@ -74,8 +75,8 @@ def test_the_link_names_the_requested_devices():
 
 def _consent_knows_requested_devices() -> bool:
     try:
-        from contextbridge.oauth.provider import requested_devices  # noqa: F401
-    except ImportError:
+        contextbridge('from contextbridge.oauth.provider import requested_devices')
+    except (OSError, subprocess.CalledProcessError):
         return False
     return True
 

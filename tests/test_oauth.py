@@ -59,8 +59,8 @@ class World:
 
 
 @contextlib.asynccontextmanager
-async def listening(runtime, settings):
-    task = asyncio.create_task(serve_oauth(runtime, settings, bind(settings.port)))
+async def listening(runtime, settings, sessions=None):
+    task = asyncio.create_task(serve_oauth(runtime, settings, bind(settings.port), sessions=sessions))
     async with httpx.AsyncClient(base_url=settings.issuer, follow_redirects=False) as http:
         for _ in range(200):
             if task.done():

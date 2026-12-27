@@ -24,7 +24,7 @@ from omnilink.front import build_front
 from omnilink.mcp_backend import MCPAdapter
 from omnilink.runtime import Intervals, Runtime, StartupError
 
-from conftest import client, serve
+from conftest import client, serve, UPSTREAM_PYTHON
 
 MOCK = str(Path(__file__).with_name('mock_upstream.py'))
 FAST = Intervals(reload=0.05, retry=0.3, revision=0.05, sweep=0.3)
@@ -32,7 +32,7 @@ FAST = Intervals(reload=0.05, retry=0.3, revision=0.05, sweep=0.3)
 
 def config(allow_alice=('mcp:mock/echo', 'mcp:mock/environment', 'mcp:mock/fail'), allow_bob=(),
            alice_token=None, bob_token=None, **server_extra):
-    server = {'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}
+    server = {'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': UPSTREAM_PYTHON, 'args': [MOCK]}
     server.update(server_extra)
     return {'servers': [server],
             'clients': [{'id': 'alice', 'token_sha256': hash_token(alice_token), 'allow': list(allow_alice)},

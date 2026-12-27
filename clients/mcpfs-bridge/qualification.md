@@ -48,6 +48,9 @@ T1 and T3 are open risks. Each agent needs its own OS user or VM, and its own pr
 
 ## Gates and results
 
+The results below are for OmniLink on MCP SDK 1. **The move to MCP SDK 2 is not qualified yet:** see
+[MCP SDK 2](#mcp-sdk-2).
+
 Run on WSL 2 with Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user. Each script's header
 says what it needs.
 
@@ -108,6 +111,26 @@ In the runs that passed, each agent met the refusal once, looked up the state af
 one shipment.
 
 The other failed runs came from the harnesses or the test machine.
+
+### MCP SDK 2
+
+The change that adds MCP 2026-07-28 ([MCP versions](../../docs/mcp-versions.md)) replaces the SDK and changes the
+bridge. On 2026-12-27 its gates ran in a Linux container, as root, with Python 3.13 and mcpfs over FUSE. That is
+compatibility evidence and not a qualification, which needs WSL 2 and an ordinary user.
+
+- **G2, G3, G5, G6 and G8** passed in full: 89, 58, 39, 49 and 55 checks. The self-tests of G2 to G6 and G8 passed.
+- **G4** passed 47 of 48 checks, which is a failure. The other needs a browser on Windows. The previous SDK gives the
+  same result in that container.
+- **G1, G7, G9 and G10** did not run.
+- The order was not kept: G5, G6 and G8 ran although G4 cannot pass there, and self-tests ran side by side.
+
+Before that, two gates failed:
+
+- **G5 found a fault.** A gateway that stops now answers the calls it cuts off with a bare "Connection closed", and
+  the bridge passed that on without saying that the outcome is unknown. It now says so.
+- **G8** counted a call as wrongly recorded that was given up while OmniLink authorized it the second time. OmniLink
+  records it as cancelled and not sent, which is true and has been so since pull request 13. The check, "each that was
+  not has none that says it ran", now accepts that record, and only for a call that never reached the upstream.
 
 ## What the results do not cover
 

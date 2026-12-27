@@ -534,8 +534,8 @@ async def test_mcp_clients_call_rest_operations_by_their_display_names(tmp_path)
                     assert {'billing__getItem', 'billing__createItem'} <= set(tools)
                     assert 'billing__deleteItem' not in tools and 'billing__getFile' not in tools
                     assert tools['billing__getItem'].description.startswith('GET /items/{id}')
-                    assert tools['billing__getItem'].annotations.readOnlyHint is True
-                    assert tools['billing__createItem'].annotations.readOnlyHint is False
+                    assert tools['billing__getItem'].annotations.read_only_hint is True
+                    assert tools['billing__createItem'].annotations.read_only_hint is False
                     result = await c.call_tool('billing__getItem', {'path': {'id': '7'}})
                     assert json.loads(result.content[0].text)['path'] == '/api/items/7'
                     assert result.structured_content['status'] == 200
