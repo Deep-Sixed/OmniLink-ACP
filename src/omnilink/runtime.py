@@ -456,7 +456,7 @@ class Runtime:
         in registry mode, retrying discovery while not ready or stale."""
         loop = asyncio.get_running_loop()
         last_attempt = loop.time()
-        while True:
+        while not self._stopping:       # also if a library absorbed the cancellation
             await asyncio.sleep(self.intervals.reload)
             due = loop.time() - last_attempt >= self.intervals.retry
             if self.mode == "registry":
@@ -475,7 +475,7 @@ class Runtime:
         loop = asyncio.get_running_loop()
         last_sweep = loop.time()
         last_purge = None
-        while True:
+        while not self._stopping:
             await asyncio.sleep(self.intervals.revision)
             if last_purge is None or loop.time() - last_purge >= self.intervals.purge:
                 last_purge = loop.time()
