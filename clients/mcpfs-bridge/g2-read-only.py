@@ -81,6 +81,7 @@ server.run(show_banner=False)
 ALL = {"lookup", "total", "echo", "payroll"}
 GRANTS = {"reader": {"lookup", "total", "echo"}, "adder": {"total"}}
 REFUSED = "Tool is not permitted"
+INVALID = "INVALID_ARGUMENTS"               # the error code (docs/errors.md)
 SCHEMA = "arguments do not match the capability schema"
 TRICKY = "it's \"quoted\" $(id) `id` \\ \u00e9\u2713\nsecond line"
 
@@ -305,14 +306,14 @@ def gate(run):
          lambda o: json.loads(o) == {"total": 5, "count": 1})
 
     # 3. Tool errors, and arguments the granted tool's schema does not allow. OmniLink
-    # authorizes the latter, then refuses them by schema before sending. The client gets
-    # the text of every refusal; the audit log has the reason.
+    # authorizes the latter, then refuses them by schema before sending. The client is
+    # told so only for a tool it may call: 4 has the same for one it may not.
     case("3: a tool error", "reader", "records__lookup", {"key": "alpha" if fault == "exit" else "missing"},
          "failed", None, "no record named missing")
     wrong = "grant" if fault == "reason" else "schema"
-    case("3: arguments of the wrong type", "reader", "records__total", {"values": "not a list"}, wrong, None, REFUSED)
-    case("3: a missing argument", "reader", "records__total", {}, "schema", None, REFUSED)
-    case("3: an unknown argument", "reader", "records__total", {"values": [1], "extra": 1}, "schema", None, REFUSED)
+    case("3: arguments of the wrong type", "reader", "records__total", {"values": "not a list"}, wrong, None, INVALID)
+    case("3: a missing argument", "reader", "records__total", {}, "schema", None, INVALID)
+    case("3: an unknown argument", "reader", "records__total", {"values": [1], "extra": 1}, "schema", None, INVALID)
     case("3: valid arguments still work afterwards", "reader", "records__total", {"values": [1]}, "completed",
          lambda o: json.loads(o) == {"total": 1, "count": 1})
 
