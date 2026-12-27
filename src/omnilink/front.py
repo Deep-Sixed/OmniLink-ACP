@@ -199,8 +199,11 @@ def credential_current(conn, principal: str, claims: dict) -> bool:
     """Whether the credential a request was authenticated with is still this
     principal's, read on ``conn``: the static token hash is still the principal's,
     or the OAuth access token, its grant and the principal are all still active."""
+    from .core.connector_gate import dedicated_connector_blocked
     if claims.get("credential") == "oauth":
         return access_current(conn, claims["token_sha256"], principal)
+    if dedicated_connector_blocked(conn, principal):
+        return False
     row = conn.execute("SELECT token_sha256 FROM principals WHERE id = ?", (principal,)).fetchone()
     return row is not None and row[0] == claims["token_sha256"]
 

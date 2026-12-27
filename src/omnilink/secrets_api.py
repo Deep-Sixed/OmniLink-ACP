@@ -167,11 +167,14 @@ class Secrets:
 
     def _admitted(self, principal: str):
         """The principal's backend identity, if it may use the vault at all now."""
-        switch = self._q1("SELECT suspended FROM vault_switch WHERE id = 1")
-        identity = self._q1("SELECT * FROM vault_identities WHERE principal_id = ?", (principal,))
-        if switch is None or switch["suspended"] or identity is None or identity["suspended"]:
-            raise SecretsError("suspended")
-        return identity
+        from .core.connector_gate import dedicated_connector_blocked
+        with self.runtime.store.snapshot() as conn:
+            switch = conn.execute("SELECT suspended FROM vault_switch WHERE id = 1").fetchone()
+            identity = conn.execute("SELECT * FROM vault_identities WHERE principal_id = ?", (principal,)).fetchone()
+            if switch is None or switch["suspended"] or identity is None or identity["suspended"] \
+                    or dedicated_connector_blocked(conn, principal):
+                raise SecretsError("suspended")
+            return identity
 
     def _limit(self, principal: str, kind: str, count: int) -> None:
         """Enforce hourly read/write limits atomically across concurrent worker threads in this process."""

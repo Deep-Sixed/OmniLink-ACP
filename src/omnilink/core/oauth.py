@@ -54,12 +54,17 @@ def new_secret(prefix: str = "") -> str:
     return prefix + secrets.token_urlsafe(32)
 
 
+from .connector_gate import dedicated_connector_blocked
+
+
 def _principal_active(conn, principal_id: str, at: datetime | None = None) -> bool:
     row = conn.execute("SELECT enabled, expires_at FROM principals WHERE id = ?", (principal_id,)).fetchone()
     if row is None or not row["enabled"]:
         return False
     at = at or datetime.now(timezone.utc)
-    return not (row["expires_at"] and datetime.fromisoformat(row["expires_at"]) <= at)
+    if row["expires_at"] and datetime.fromisoformat(row["expires_at"]) <= at:
+        return False
+    return not dedicated_connector_blocked(conn, principal_id)
 
 
 def _admin_active(conn, admin_id: str, at: datetime | None = None) -> bool:

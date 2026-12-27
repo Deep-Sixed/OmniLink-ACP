@@ -66,12 +66,17 @@ class Delegation(Protocol):
     def permits(self, principal_id: str, capability_id: str) -> bool: ...
 
 
+from .connector_gate import dedicated_connector_blocked
+
+
 def _active_principal(conn, principal_id: str) -> str | None:
     principal = conn.execute("SELECT enabled, expires_at FROM principals WHERE id = ?", (principal_id,)).fetchone()
     if principal is None or not principal["enabled"]:
         return "principal inactive"
     if principal["expires_at"] and datetime.fromisoformat(principal["expires_at"]) <= datetime.now(timezone.utc):
         return "principal expired"
+    if dedicated_connector_blocked(conn, principal_id):
+        return "connector retired"
     return None
 
 
@@ -130,7 +135,8 @@ class Evaluator:
         key = (principal_id, capability_id, policy_revision,
                upstream["current_snapshot_id"] if upstream else None)
         cached = self._cache.get(key)
-        if cached is not None and not self._time_sensitive(conn, principal_id):
+        if cached is not None and not self._time_sensitive(conn, principal_id) \
+                and not dedicated_connector_blocked(conn, principal_id):
             return cached
         result = self._evaluate_local(conn, principal_id, capability_id, namespace, upstream, policy_revision)
         if len(self._cache) >= CACHE_LIMIT:

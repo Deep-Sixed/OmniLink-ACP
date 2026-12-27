@@ -110,7 +110,7 @@ def test_migration_2_preserves_existing_grants(tmp_path):
     conn.close()
     path.chmod(0o600)
     store = Store(path)
-    assert store.schema_version == LATEST == 15
+    assert store.schema_version == LATEST == 16
     assert [tuple(r) for r in store.query('SELECT subject_id, effect, target FROM grants')] == [('alice', 'deny', 'docs')]
     assert store.query_one("SELECT COUNT(*) FROM sqlite_master WHERE name = 'grants_by_subject'")[0] == 1
     store.close()

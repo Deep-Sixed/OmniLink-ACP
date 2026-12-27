@@ -1677,20 +1677,27 @@ class Management:
         return client
 
     async def create_client(self, request: Request, change: Change, body: dict) -> dict:
-        _fields(body, {"id", "expires_at"}, {"id"})
+        _fields(body, {"id", "expires_at", "auth_mode"}, {"id"})
         client, expires = body["id"], _when(body.get("expires_at"))
+        auth_mode = body.get("auth_mode", "static")
+        if auth_mode not in ("static", "oauth"):
+            raise Refused(400, "auth_mode must be static or oauth")
         if not isinstance(client, str) or not PRINCIPAL_ID.fullmatch(client):
             raise Refused(400, "client id must match [a-z][a-z0-9-]{0,63}")
-        token = new_token()
+        token = None if auth_mode == "oauth" else new_token()
+        token_hash = None if token is None else hash_token(token)
 
         def fn(conn):
             if self._registry().get_principal(client) is not None:
                 raise Refused(409, "client already exists")
-            self._registry().add_principal(client, hash_token(token), expires)
+            self._registry().add_principal(client, token_hash, expires)
 
         await change.run("client.create", fn)
-        # The token is shown once; only its hash is stored.
-        return {"id": client, "token": token, "expires_at": expires.isoformat() if expires else None}
+        # The token is shown once; only its hash is stored (or None for OAuth-only clients, CD-2).
+        out = {"id": client, "token": token, "expires_at": expires.isoformat() if expires else None}
+        if "auth_mode" in body:
+            out["auth_mode"] = auth_mode
+        return out
 
     async def rotate_client(self, request: Request, change: Change, body: dict) -> dict:
         _fields(body, set())

@@ -342,7 +342,7 @@ def test_upgrading_a_schema_2_database_keeps_everything_and_starts_in_file_mode(
     path.chmod(0o600)
     store = Store(path)
     try:
-        assert store.schema_version == LATEST == 15
+        assert store.schema_version == LATEST == 16
         assert store.query_one('SELECT token_sha256 FROM principals')['token_sha256'] == hash_token('t' * 40)
         assert store.query_one('SELECT mode FROM config_state')['mode'] == 'file'
         assert store.query('SELECT * FROM admins') == []

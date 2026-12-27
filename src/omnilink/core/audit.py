@@ -42,6 +42,9 @@ ALLOWED_DETAIL_KEYS = frozenset({
     "vault_interface",
     # 5c.4: the held operation (its id) an approval decision or a release concerned.
     "vault_approval",
+    # Dedicated connectors (Phase C0, AG-8): bounded scalar lifecycle identifiers only.
+    "connector_id", "connector_version", "connector_instance", "provider", "provider_account",
+    "retirement_task", "ownership",
 })
 MAX_DETAIL_VALUE = 200
 MAX_DETAIL_BYTES = 2048

@@ -202,12 +202,14 @@ class Registry:
         return [_capability(r) for r in self.store.query(CURRENT_CAPABILITIES + " ORDER BY c.capability_id")]
 
     def principal_active(self, principal_id: str) -> bool:
-        row = self.store.query_one("SELECT enabled, expires_at FROM principals WHERE id = ?", (principal_id,))
-        if row is None or not row["enabled"]:
-            return False
-        if row["expires_at"] and datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc):
-            return False
-        return True
+        from .connector_gate import dedicated_connector_blocked
+        with self.store.snapshot() as conn:
+            row = conn.execute("SELECT enabled, expires_at FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if row is None or not row["enabled"]:
+                return False
+            if row["expires_at"] and datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc):
+                return False
+            return not dedicated_connector_blocked(conn, principal_id)
 
     def principal_for_token(self, token_sha256: str) -> tuple[str, datetime | None] | None:
         """The active principal holding this token hash, with its expiry, or None.

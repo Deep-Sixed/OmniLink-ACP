@@ -779,6 +779,101 @@ WHEN OLD.state IN ('denied', 'released', 'expired')
   OR NEW.created_at IS NOT OLD.created_at OR NEW.expires_at IS NOT OLD.expires_at
 BEGIN SELECT RAISE(ABORT, 'a held vault operation cannot be changed this way'); END;
 """),
+    (16, """
+-- Dedicated connectors (Phase C0; docs/dedicated-connectors.md). Never a secret here.
+-- One active connector instance per principal (unconditional partial unique index);
+-- retirement is final; post-commit cleanup is tracked in a durable, lease-fenced outbox.
+CREATE TABLE connector_instances (
+    id TEXT PRIMARY KEY NOT NULL CHECK (typeof(id) = 'text' AND length(id) > 0),
+    connector_id TEXT NOT NULL CHECK (typeof(connector_id) = 'text' AND length(connector_id) > 0),
+    installed_version TEXT NOT NULL CHECK (typeof(installed_version) = 'text' AND length(installed_version) > 0),
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    principal_ownership TEXT NOT NULL CHECK (principal_ownership IN ('dedicated', 'shared_legacy')),
+    provider_account_id TEXT REFERENCES provider_accounts(id),
+    client_registration_id TEXT REFERENCES client_registrations(id),
+    oauth_grant_id TEXT REFERENCES oauth_grants(id),
+    auth_mode TEXT NOT NULL CHECK (auth_mode IN ('oauth2_pkce', 'static_bearer')),
+    state TEXT NOT NULL CHECK (state IN (
+        'staged', 'pending_consent', 'active', 'degraded', 'outdated',
+        'retiring', 'retiring_pending_file_removal', 'retired'
+    )),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    retired_at TEXT,
+    retired_reason TEXT
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX connector_instances_active_principal ON connector_instances(principal_id)
+    WHERE state != 'retired';
+CREATE TRIGGER connector_instances_no_delete BEFORE DELETE ON connector_instances
+BEGIN SELECT RAISE(ABORT, 'connector instances are never deleted'); END;
+CREATE TRIGGER connector_instances_no_replace BEFORE INSERT ON connector_instances
+WHEN EXISTS (SELECT 1 FROM connector_instances WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'connector instances cannot be replaced'); END;
+CREATE TRIGGER connector_instances_immutable BEFORE UPDATE ON connector_instances
+WHEN NEW.id <> OLD.id OR NEW.connector_id <> OLD.connector_id OR NEW.principal_id <> OLD.principal_id
+  OR NEW.principal_ownership <> OLD.principal_ownership OR NEW.created_at <> OLD.created_at
+BEGIN SELECT RAISE(ABORT, 'connector instance identity and ownership are immutable'); END;
+CREATE TRIGGER connector_instances_retirement_final BEFORE UPDATE ON connector_instances
+WHEN OLD.state = 'retired'
+  OR (OLD.state IN ('retiring', 'retiring_pending_file_removal')
+      AND NEW.state NOT IN ('retiring', 'retiring_pending_file_removal', 'retired'))
+BEGIN SELECT RAISE(ABORT, 'connector retirement is final'); END;
+-- Conclusively attributed OAuth grants bound to a connector instance (never guessed by
+-- untrusted client_name). Unattributed grants on a shared_legacy principal stay outside
+-- this table and are never auto-revoked during connector retirement.
+CREATE TABLE connector_instance_grants (
+    connector_instance_id TEXT NOT NULL REFERENCES connector_instances(id),
+    oauth_grant_id TEXT NOT NULL REFERENCES oauth_grants(id),
+    attribution_source TEXT NOT NULL CHECK (attribution_source IN ('enrollment', 'admin_plan')),
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (connector_instance_id, oauth_grant_id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX connector_instance_grants_unique_grant ON connector_instance_grants(oauth_grant_id);
+CREATE TRIGGER connector_instance_grants_no_delete BEFORE DELETE ON connector_instance_grants
+BEGIN SELECT RAISE(ABORT, 'connector grant attributions are never deleted'); END;
+CREATE TRIGGER connector_instance_grants_no_update BEFORE UPDATE ON connector_instance_grants
+BEGIN SELECT RAISE(ABORT, 'connector grant attributions are immutable'); END;
+CREATE TRIGGER connector_instance_grants_no_replace BEFORE INSERT ON connector_instance_grants
+WHEN EXISTS (SELECT 1 FROM connector_instance_grants
+             WHERE connector_instance_id = NEW.connector_instance_id AND oauth_grant_id = NEW.oauth_grant_id)
+BEGIN SELECT RAISE(ABORT, 'connector grant attributions cannot be replaced'); END;
+-- Durable, lease-fenced post-commit retirement outbox: zero disk or network I/O inside
+-- SQLite transactions; monotonic lease_epoch fences expired workers; never holds secrets.
+CREATE TABLE connector_retirement_tasks (
+    task_id TEXT PRIMARY KEY NOT NULL CHECK (typeof(task_id) = 'text' AND length(task_id) > 0),
+    connector_instance_id TEXT NOT NULL REFERENCES connector_instances(id),
+    task_kind TEXT NOT NULL CHECK (task_kind IN ('upstream_rfc7009_revoke', 'delete_secret_file')),
+    target_ref TEXT NOT NULL CHECK (typeof(target_ref) = 'text' AND length(target_ref) > 0),
+    depends_on_task_id TEXT REFERENCES connector_retirement_tasks(task_id),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'in_progress', 'done', 'failed', 'acknowledged')),
+    lease_epoch INTEGER NOT NULL DEFAULT 0 CHECK (typeof(lease_epoch) = 'integer' AND lease_epoch >= 0),
+    lease_token TEXT,
+    leased_until REAL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (typeof(attempts) = 'integer' AND attempts >= 0),
+    last_error_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX connector_retirement_tasks_unique_target
+    ON connector_retirement_tasks(connector_instance_id, task_kind, target_ref);
+CREATE INDEX connector_retirement_tasks_by_instance
+    ON connector_retirement_tasks(connector_instance_id, status);
+CREATE TRIGGER connector_retirement_tasks_no_delete BEFORE DELETE ON connector_retirement_tasks
+BEGIN SELECT RAISE(ABORT, 'retirement tasks are never deleted'); END;
+CREATE TRIGGER connector_retirement_tasks_no_replace BEFORE INSERT ON connector_retirement_tasks
+WHEN EXISTS (SELECT 1 FROM connector_retirement_tasks WHERE task_id = NEW.task_id)
+BEGIN SELECT RAISE(ABORT, 'retirement tasks cannot be replaced'); END;
+CREATE TRIGGER connector_retirement_tasks_immutable BEFORE UPDATE ON connector_retirement_tasks
+WHEN NEW.task_id <> OLD.task_id OR NEW.connector_instance_id <> OLD.connector_instance_id
+  OR NEW.task_kind <> OLD.task_kind OR NEW.target_ref <> OLD.target_ref
+  OR NEW.depends_on_task_id IS NOT OLD.depends_on_task_id OR NEW.created_at <> OLD.created_at
+  OR NEW.lease_epoch < OLD.lease_epoch OR NEW.attempts < OLD.attempts
+BEGIN SELECT RAISE(ABORT, 'retirement task identity and fencing counters are immutable'); END;
+CREATE TRIGGER connector_retirement_tasks_terminal BEFORE UPDATE ON connector_retirement_tasks
+WHEN OLD.status IN ('done', 'acknowledged')
+BEGIN SELECT RAISE(ABORT, 'a completed retirement task is final'); END;
+"""),
 ]
 
 
@@ -810,7 +905,7 @@ REQUIRED = {
               "principal_credentials", "provider_accounts", "client_registrations", "worker_instances",
               "agent_profile_revisions", "identity_migration_runs", "identity_associations",
               "vault_identities", "vault_grants", "vault_names", "vault_limits", "vault_switch",
-              "vault_held"},
+              "vault_held", "connector_instances", "connector_instance_grants", "connector_retirement_tasks"},
     "trigger": {"audit_events_no_update", "audit_events_no_delete", "audit_events_no_replace",
                 "task_events_no_update", "task_events_no_delete", "task_events_no_replace",
                 "config_state_one_way", "config_state_no_delete", "admins_token_not_a_client",
@@ -831,10 +926,18 @@ REQUIRED = {
                 "identity_associations_revocation_final", "identity_associations_no_delete",
                 "identity_associations_no_replace", "identity_associations_immutable_fields",
                 "identity_associations_active_valid_insert",
-                "identity_associations_active_valid_update", "vault_switch_no_delete", "vault_held_final"},
+                "identity_associations_active_valid_update", "vault_switch_no_delete", "vault_held_final",
+                "connector_instances_no_delete", "connector_instances_no_replace",
+                "connector_instances_immutable", "connector_instances_retirement_final",
+                "connector_instance_grants_no_delete", "connector_instance_grants_no_update",
+                "connector_instance_grants_no_replace", "connector_retirement_tasks_no_delete",
+                "connector_retirement_tasks_no_replace", "connector_retirement_tasks_immutable",
+                "connector_retirement_tasks_terminal"},
     "index": {"upstreams_active_namespace", "grants_by_subject", "tasks_upstream_ref", "tasks_request_id",
               "delegations_active", "principal_credentials_active", "identity_associations_current",
-              "vault_grants_one", "vault_held_by_state"},
+              "vault_grants_one", "vault_held_by_state", "connector_instances_active_principal",
+              "connector_instance_grants_unique_grant", "connector_retirement_tasks_unique_target",
+              "connector_retirement_tasks_by_instance"},
 }
 # Columns a migration adds to a table that existed before it, as (schema, table, column).
 # The names in REQUIRED cannot show that such a migration ran. Development branches used
@@ -867,7 +970,14 @@ EXACT = {"audit_events_no_update", "audit_events_no_delete", "audit_events_no_re
          "identity_associations_no_delete", "identity_associations_no_replace",
          "identity_associations_immutable_fields", "identity_associations_active_valid_insert",
          "identity_associations_active_valid_update", "vault_grants_one", "vault_switch_no_delete",
-         "vault_held_final"}
+         "vault_held_final", "connector_instances_active_principal",
+         "connector_instances_no_delete", "connector_instances_no_replace",
+         "connector_instances_immutable", "connector_instances_retirement_final",
+         "connector_instance_grants_unique_grant", "connector_instance_grants_no_delete",
+         "connector_instance_grants_no_update", "connector_instance_grants_no_replace",
+         "connector_retirement_tasks_unique_target", "connector_retirement_tasks_no_delete",
+         "connector_retirement_tasks_no_replace", "connector_retirement_tasks_immutable",
+         "connector_retirement_tasks_terminal"}
 
 
 def _create_exclusive(path: Path) -> None:
