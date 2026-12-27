@@ -469,7 +469,7 @@ async def test_mcp_clients_call_unary_methods_and_never_see_streams(tmp_path):
                     with pytest.raises(ToolError, match='gRPC status FAILED_PRECONDITION') as raised:
                         await c.call_tool('billing__Items_Fail', {})
                     assert 'secret' not in str(raised.value)
-                    with pytest.raises(ToolError, match='not permitted'):
+                    with pytest.raises(ToolError, match='INVALID_ARGUMENTS'):
                         await c.call_tool('billing__Items_GetItem', {'itemId': 1})
                 async with client(url, setup.bob) as c:
                     assert not [t for t in await c.list_tools() if t.name.startswith('billing__')]
