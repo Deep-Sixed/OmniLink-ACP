@@ -241,9 +241,9 @@ def gate(run, fault):
             self.ordered = [row[0] for row in rows] == sorted((row[0] for row in rows), key=lambda kind: kind != "invoke.authorize")
             self.ran = ran(tool)
             # Sent: one result. A result that says completed needs an upstream that finished.
-            # Not sent: none, or one that says so, if it was given up while being authorized again.
-            unsent = [(row[4], row[5]) for row in self.rows if row[0] == "invoke.result"] in \
-                ([], [("cancelled", "caller cancelled; not_sent")])
+            # Not sent: none, or, once authorized, one that says so: given up while being authorized again.
+            results = [(row[4], row[5]) for row in self.rows if row[0] == "invoke.result"]
+            unsent = not results or (self.asked and results == [("cancelled", "caller cancelled; not_sent")])
             self.sound = self.owned and self.ordered and self.ran.count("start") <= 1 and (
                 (self.sent and len(self.status) == 1 and not self.why) if self.sent else
                 (unsent and not self.ran and steps in ([], [ASKED]) and not self.why)) \
