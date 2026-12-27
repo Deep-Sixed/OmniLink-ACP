@@ -48,8 +48,8 @@ T1 and T3 are open risks. Each agent needs its own OS user or VM, and its own pr
 
 ## Gates and results
 
-The results below are for OmniLink on MCP SDK 1. **The move to MCP SDK 2 is not qualified yet:** see
-[MCP SDK 2](#mcp-sdk-2).
+The results below are for OmniLink on MCP SDK 1. **On MCP SDK 2, G2 to G8 have passed, and G9 and G10 have not run:**
+see [MCP SDK 2](#mcp-sdk-2).
 
 Run on WSL 2 with Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user. Each script's header
 says what it needs.
@@ -115,22 +115,33 @@ The other failed runs came from the harnesses or the test machine.
 ### MCP SDK 2
 
 The change that adds MCP 2026-07-28 ([MCP versions](../../docs/mcp-versions.md)) replaces the SDK and changes the
-bridge. On 2026-12-27 its gates ran in a Linux container, as root, with Python 3.13 and mcpfs over FUSE. That is
-compatibility evidence and not a qualification, which needs WSL 2 and an ordinary user.
+bridge. On 2026-12-27 its gates ran at commit `c2c6eeb`, with FastMCP 4.2.11 and MCP SDK 2.4.1, on WSL 2 with
+Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user, with the same builds of mcpfs as before.
 
-- **G2, G3, G5, G6 and G8** passed in full: 89, 58, 39, 49 and 55 checks. The self-tests of G2 to G6 and G8 passed.
-- **G4** passed 47 of 48 checks, which is a failure. The other needs a browser on Windows. The previous SDK gives the
-  same result in that container.
-- **G1, G7, G9 and G10** did not run.
-- The order was not kept: G5, G6 and G8 ran although G4 cannot pass there, and self-tests ran side by side.
+- **G2 to G6 and G8** passed in full, in order: 89, 58, 48, 39, 49 and 55 checks. Each gate's self-test passed before
+  the next gate started.
+- **G7** passed after them, with 80 checks and its self-test, in a WSL distribution of its own with Windows
+  interoperability and drives turned off.
+- **G9 and G10 have not run** on MCP SDK 2. They need a gateway that runs this change, because the bridge and the
+  gateway's calls changed.
+- **G1** did not run again. It uses neither OmniLink nor the bridge.
 
-Before that, two gates failed:
+What failed before that:
 
 - **G5 found a fault.** A gateway that stops now answers the calls it cuts off with a bare "Connection closed", and
   the bridge passed that on without saying that the outcome is unknown. It now says so.
 - **G8** counted a call as wrongly recorded that was given up while OmniLink authorized it the second time. OmniLink
   records it as cancelled and not sent, which is true and has been so since pull request 13. The check, "each that was
-  not has none that says it ran", now accepts that record, and only for a call that never reached the upstream.
+  not has none that says it ran", now accepts that record, and only for a call that was authorized and never reached
+  the upstream.
+- **G2's self-test** missed one of its faults at `4431f57`, while other work kept the machine busy. The likely cause is
+  the limit of five seconds in unmodified mcpfs: calls reached it when the machine was loaded on purpose. The previous
+  version did not reach it in the same trial, but failed other checks. A STDIO upstream on FastMCP 4 took about 0.3
+  seconds longer for each call there, 1.6 instead of 1.3, which leaves less room. The sequence started again from G2,
+  and each step waited for the machine to be quiet. The checks did not change.
+
+The whole sequence, with G7, then passed at `4431f57`. It was repeated because the merge of pull request 38
+changed how sessions with upstreams close.
 
 ## What the results do not cover
 
