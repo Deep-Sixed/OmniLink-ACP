@@ -659,23 +659,42 @@ def take_backup(database: Path, to: Path | None = None) -> str:
         version = store.schema_version
     finally:
         store.close()
-    return f"Verified backup: {path} (schema {version})"
+    # Then the secrets of the entries active in that snapshot; if they cannot be
+    # copied, the backup is not kept.
+    from .core.store import _unlink_quietly
+    from .secret_backup import backup_secrets
+    try:
+        secrets = backup_secrets(database, path)
+    except BaseException:
+        _unlink_quietly(path)
+        raise
+    return f"Verified backup: {path} (schema {version}); {secrets.summary()}"
 
 
 def restore_backup(backup: Path, database: Path) -> str:
     """Restore ``backup`` as ``database`` (5c-4). The destination must not exist, and
     its instance lock is held throughout, so no gateway can be running on it. A backup
     of an older schema is migrated forward, after its own pre-migration backup."""
+    from .core.store import _unlink_quietly
+    from .secret_backup import check_restore_targets, restore_secrets
     if database.exists():
         raise StoreError(f"{database} exists; restore into a new path (move the current database aside first)")
+    check_restore_targets(backup, database)
     with InstanceLock(database):
         store = Store.restore(backup, database)
         try:
             version, kept = store.schema_version, store.pre_migration_backup
         finally:
             store.close()
+        # The backup's secrets, for the entries active in the restored database; if
+        # they cannot be restored, neither is the database.
+        try:
+            secrets = restore_secrets(backup, database)
+        except BaseException:
+            _unlink_quietly(database)
+            raise
     note = f"; the backup's schema was migrated forward (pre-migration copy: {kept})" if kept else ""
-    return f"Restored {backup} as {database} (schema {version}){note}"
+    return f"Restored {backup} as {database} (schema {version}){note}; {secrets.summary()}"
 
 
 def main(argv: list[str] | None = None) -> None:

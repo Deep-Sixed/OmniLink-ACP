@@ -11,6 +11,7 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .auth import ConfigError, hash_token, new_token
 from .config_sync import parse_config
@@ -116,6 +117,13 @@ def main() -> None:
     parser.add_argument("--oauth-redirect-host", action="append", default=[], metavar="HOST",
                         help="a host OAuth clients may redirect to over https (repeatable; loopback http is "
                              "always allowed)")
+    parser.add_argument("--oauth-redirect-uri", action="append", default=[], metavar="URI",
+                        help="an exact https redirect URI OAuth clients may register, for a host not allowed as a "
+                             "whole with --oauth-redirect-host (repeatable)")
+    parser.add_argument("--oauth-client-metadata-host", action="append", default=[], metavar="HOST",
+                        help="a host whose OAuth Client ID Metadata Documents OmniLink fetches, for clients whose "
+                             "client_id is such a document's https URL; their redirect URIs come from the "
+                             "document (repeatable; off by default)")
     parser.add_argument("--oauth-principal-hint", action="append", default=[], metavar="HOST=PRINCIPAL",
                         help="on the consent page, preselect PRINCIPAL for a client whose redirect URI is on HOST "
                              "(repeatable; the administrator still confirms it)")
@@ -153,6 +161,12 @@ def main() -> None:
                         help="the operator's plugins file (5a-2): contained plugins and their approved hooks")
     parser.add_argument("--a2a-facade", action="store_true",
                         help="also offer A2A agents to MCP clients as four generic tools (4b; off by default)")
+    parser.add_argument("--session-limit", type=int, default=64, metavar="N",
+                        help="the most stateful MCP sessions one principal may hold open on each MCP listener "
+                             "(1 to 10000, default 64); a request opening another gets 503 until one ends")
+    parser.add_argument("--session-idle-seconds", type=float, default=1800.0, metavar="SECONDS",
+                        help="end an MCP session after this long with no request in flight and no open stream "
+                             "(1 to 604800, default 1800); the client then initializes again")
     parser.add_argument("--new-client-token", action="store_true",
                         help="print a new client token and the token_sha256 for its config entry")
     args = parser.parse_args()
@@ -204,6 +218,11 @@ def main() -> None:
     if admin_port == args.port:
         sys.exit("--admin-port must differ from --port: the control plane has its own listener")
 
+    from .sessions import SessionLimitError, SessionLimits
+    try:
+        session_limits = SessionLimits(args.session_limit, args.session_idle_seconds)
+    except SessionLimitError as exc:
+        sys.exit(f"--session-limit / --session-idle-seconds: {exc}")
     if args.grpc_port is not None and args.grpc_port in (args.port, admin_port, args.oauth_port):
         sys.exit("--grpc-port must differ from the other ports: it is a listener of its own")
 
@@ -248,15 +267,28 @@ def main() -> None:
 
     oauth_settings = None
     if args.oauth_port is not None:
-        from .oauth import OAuthSettings
+        from .oauth import OAuthSettings, normal_redirect
         if args.oauth_port in (args.port, admin_port):
             sys.exit("--oauth-port must differ from --port and --admin-port: it is an isolated listener")
         if not 60 <= args.oauth_access_seconds <= 3600:
             sys.exit("--oauth-access-seconds must be between 60 and 3600")
         hosts = tuple(h.lower() for h in args.oauth_redirect_host)
-        if any(not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", h)
-               for h in hosts):
+        if any(not _DNS_NAME.fullmatch(h) for h in hosts):
             sys.exit("--oauth-redirect-host must be a DNS host name")
+        uris = []
+        for item in args.oauth_redirect_uri:
+            parts = urlsplit(item)
+            host = (parts.hostname or "").lower()
+            if (parts.scheme.lower() != "https" or parts.username or parts.password or parts.fragment
+                    or not _DNS_NAME.fullmatch(host)):
+                sys.exit("--oauth-redirect-uri must be an https URI on a DNS host name, "
+                         "with no credentials or fragment")
+            uri = normal_redirect(item)
+            if uri not in uris:
+                uris.append(uri)
+        metadata_hosts = tuple(dict.fromkeys(h.lower() for h in args.oauth_client_metadata_host))
+        if any(not _DNS_NAME.fullmatch(h) for h in metadata_hosts):
+            sys.exit("--oauth-client-metadata-host must be a DNS host name")
         hints = []
         for item in args.oauth_principal_hint:
             host, _, principal = item.partition("=")
@@ -266,7 +298,9 @@ def main() -> None:
             if any(h == host for h, _ in hints):
                 sys.exit(f"--oauth-principal-hint names {host} more than once")
             hints.append((host, principal.strip()))
-        oauth_settings = OAuthSettings(args.oauth_port, hosts, access_seconds=args.oauth_access_seconds,
+        oauth_settings = OAuthSettings(args.oauth_port, hosts, redirect_uris=tuple(uris),
+                                       client_metadata_hosts=metadata_hosts,
+                                       access_seconds=args.oauth_access_seconds,
                                        principal_hints=tuple(hints),
                                        admin_port=admin_port, tls=http_tls is not None,
                                        public_host=args.public_host.lower() if args.public_host else None,
@@ -309,33 +343,47 @@ def main() -> None:
                           scheme="https" if http_tls is not None else "http", data_port=args.port,
                           admin_port=admin_port, grpc_port=args.grpc_port,
                           redirect_hosts=oauth_settings.redirect_hosts if oauth_settings is not None else (),
+                          redirect_uris=oauth_settings.redirect_uris if oauth_settings is not None else (),
+                          client_metadata_hosts=(oauth_settings.client_metadata_hosts
+                                                 if oauth_settings is not None else ()),
                           principal_hints=oauth_settings.principal_hints if oauth_settings is not None else ())
 
     async def serve() -> None:
         async with Runtime(args.config, database, a2a_facade=args.a2a_facade, plugins=args.plugins) as runtime:
             gateway = build_front(runtime)
-            from .tls import uvicorn_tls
-            planes = [asyncio.create_task(gateway.run_async(transport="http", host=LOOPBACK, port=args.port,
-                                                            path="/mcp", uvicorn_config=uvicorn_tls(http_tls))),
+            from .listeners import ConnectionGuard, limit_loop_logging, limit_server_logging
+            # One connection budget for every HTTP listener: they share this process's
+            # descriptors.
+            guard = ConnectionGuard.for_process()
+            limit_loop_logging(asyncio.get_running_loop())
+            limit_server_logging()
+            from .front import serve as serve_data
+            planes = [asyncio.create_task(serve_data(gateway, args.port, host=LOOPBACK, tls=http_tls, guard=guard,
+                                                     sessions=session_limits)),
                       asyncio.create_task(serve_management(runtime, sock=admin_socket, oauth=admin_oauth,
-                                                           tls=http_tls, endpoints=endpoints))]
+                                                           tls=http_tls, endpoints=endpoints, guard=guard))]
             if oauth_socket is not None:
                 from .oauth import serve as serve_oauth
-                planes.append(asyncio.create_task(serve_oauth(runtime, oauth_settings, oauth_socket, http_tls)))
+                planes.append(asyncio.create_task(serve_oauth(runtime, oauth_settings, oauth_socket, http_tls,
+                                                              guard=guard, sessions=session_limits)))
             if args.grpc_port is not None:
                 from .grpc_front import serve as serve_grpc
                 planes.append(asyncio.create_task(serve_grpc(runtime, args.grpc_port, grpc_tls)))
             if secrets_socket is not None:
                 from .secrets_api import serve as serve_secrets
-                planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls)))
+                planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls, guard=guard)))
+            stopping = asyncio.create_task(guard.stopping.wait())
             try:
-                done, _ = await asyncio.wait(planes, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait([*planes, stopping], return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()          # a listener that failed stops the gateway
             finally:
-                for task in planes:
+                # On a signal too, so that no listener takes calls while another is still stopping.
+                for task in [*planes, stopping]:
                     task.cancel()
-                await asyncio.gather(*planes, return_exceptions=True)
+                # With the listeners, not after them: they end their sessions, and a call in one
+                # would be recorded as cancelled by its caller.
+                await asyncio.gather(runtime.stop_calls(), *planes, return_exceptions=True)
 
     try:
         asyncio.run(serve())

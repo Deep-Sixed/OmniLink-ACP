@@ -29,10 +29,21 @@ contain ``_``, so the mapping is injective; it is still checked, and a collision
 hides every tool (fail closed). A capability whose name MCP clients cannot carry
 is not exposed; the runtime refuses to start if any exists, as Phase 2b did.
 
-**Errors.** OmniLink's own errors are the same small set Phase 2b used, and their
-reasons stay in the audit log. An MCP tool error carries the upstream tool's own
-text, after the post-invoke guardrails, as a result would, or ``Upstream returned a
-tool error`` when there is no text to show (see ``mcp_backend``).
+**Errors.** A refused or failed call is an MCP tool error whose text is a JSON
+envelope, ``{"error": {"code": ..., "message": ...}}``, chosen from a fixed table
+(``ERROR_CODES``): the code says what happened and whether the request reached the
+upstream, so an agent can recover. The message is OmniLink's own fixed text, except
+that ``UPSTREAM_TOOL_ERROR`` carries the upstream tool's own text, after the
+post-invoke guardrails, where the upstream's settings allow it (by default only an
+upstream given no credential; see ``mcp_backend``).
+Internal reasons are never passed on; they stay in the audit log.
+
+**The listener** (``serve``) answers only requests that name it by a loopback name
+(``127.0.0.1``, ``localhost`` or ``::1``, any port) and, from a browser, only pages
+on a loopback origin or its own: a page at another name that DNS rebinding points at
+this machine gets nothing, not even ``/healthz``. It runs under the process's
+connection admission (``listeners.ConnectionGuard``), and its MCP sessions stay
+stateful, limited per principal and ended when idle (``sessions.SessionLimits``).
 """
 from __future__ import annotations
 
@@ -42,12 +53,14 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Any
 
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.auth import AccessToken, TokenVerifier
 from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.middleware import Middleware
 from fastmcp.server.providers import Provider
 from fastmcp.tools import Tool
 from fastmcp.tools.tool import ToolResult
@@ -55,9 +68,10 @@ from mcp.types import ContentBlock, TextContent, ToolAnnotations
 from pydantic import PrivateAttr, TypeAdapter
 
 from .auth import MIN_TOKEN_LENGTH, hash_token
-from .capabilities import CapabilityError, parse_capability
+from .capabilities import NAMESPACE, CapabilityError, parse_capability
 from .config_sync import SyncState
 from .core.adapter import Status
+from .core.audit import AuditUnavailable
 from .core.dispatch import Denied, Dispatcher
 from .core.oauth import access_current
 from .core.model import Capability
@@ -68,10 +82,102 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 NOT_READY = "Gateway configuration is not available"
 NOT_PERMITTED = "Tool is not permitted"
+BUSY = "Gateway is busy; retry later. Nothing was sent"          # admission refused the call
 TOOL_ERROR = "Upstream returned a tool error"
 HTTP_ERROR = "Upstream returned HTTP {}"
 GRPC_ERROR = "Upstream returned gRPC status {}"
 FAILED = "Upstream invocation failed"
+# Audit reasons for calls refused before there is a capability to authorize.
+UNKNOWN = "unknown tool"
+COLLISION = "tool names collide"
+
+# The error codes a caller can see (docs/errors.md), each with OmniLink's own fixed message. The
+# code is stable; the message is for people. UPSTREAM_TOOL_ERROR shows the tool's own text
+# when there is any. "Nothing was sent" is said only where the dispatcher guarantees that the
+# request never left OmniLink.
+ERROR_CODES: dict[str, str] = {
+    "GATEWAY_NOT_READY": NOT_READY,
+    "TOOL_NOT_PERMITTED": NOT_PERMITTED,
+    "INVALID_ARGUMENTS": "The arguments do not match the tool's input schema; nothing was sent",
+    "GATEWAY_BUSY": BUSY,
+    "DEVICE_NOT_AVAILABLE": "The requested device does not exist or is not available to this client; "
+                            "nothing was sent",
+    "DELEGATION_UNAVAILABLE": "This client has no usable delegation for the upstream; nothing was sent",
+    "CREDENTIAL_UNAVAILABLE": "This client has no usable credential for the upstream; nothing was sent",
+    "UPSTREAM_UNAVAILABLE": "The upstream could not be reached; nothing was sent",
+    "DEADLINE_EXCEEDED": "The call's deadline passed before it was sent; nothing was sent",
+    "NOT_SENT": "The call was not sent to the upstream",
+    "UPSTREAM_TOOL_ERROR": TOOL_ERROR,
+    "UPSTREAM_ERROR_WITHHELD": "Upstream returned an error that a guardrail withheld",
+    "UPSTREAM_HTTP_ERROR": HTTP_ERROR,
+    "UPSTREAM_GRPC_ERROR": GRPC_ERROR,
+    "RESULT_INVALID": "The upstream's result was not accepted",
+    "RESULT_TOO_LARGE": "The upstream's result is too large",
+    "RESULT_WITHHELD": "The upstream's result was withheld by a guardrail",
+    "OUTCOME_UNKNOWN": "The call may have reached the upstream and its outcome is unknown; "
+                       "check before retrying",
+    "UPSTREAM_INVOCATION_FAILED": FAILED,
+}
+
+# A dispatcher status (protocol, code) to the caller's code. Anything else is
+# UPSTREAM_INVOCATION_FAILED.
+_STATUS_CODES = {
+    ("mcp", "tool_error"): "UPSTREAM_TOOL_ERROR",
+    ("mcp", "device_not_delegated"): "DEVICE_NOT_AVAILABLE",
+    ("mcp", "delegation_unavailable"): "DELEGATION_UNAVAILABLE",
+    ("mcp", "credential_unavailable"): "CREDENTIAL_UNAVAILABLE",
+    ("mcp", "upstream_unavailable"): "UPSTREAM_UNAVAILABLE",
+    ("mcp", "unrecognized_device_listing"): "RESULT_INVALID",
+    ("omnilink", "deadline_exceeded"): "DEADLINE_EXCEEDED",
+    ("omnilink", "not_sent"): "NOT_SENT",
+    ("omnilink", "error_withheld"): "UPSTREAM_ERROR_WITHHELD",
+    ("omnilink", "output_invalid"): "RESULT_INVALID",
+    ("omnilink", "result_too_large"): "RESULT_TOO_LARGE",
+    ("omnilink", "result_withheld"): "RESULT_WITHHELD",
+}
+
+# The dispatcher's refusals a caller may tell apart; every other refusal is
+# TOOL_NOT_PERMITTED. Input is validated only after authorization, so an invalid
+# argument never reveals a tool the caller may not call.
+_DENIED_CODES = {
+    "arguments do not match the capability schema": "INVALID_ARGUMENTS",
+}
+
+
+def tool_error(code: str, *args: object) -> ToolError:
+    """An MCP tool error carrying ``code`` and its fixed message (formatted with
+    ``args``, which are OmniLink's own: an HTTP or gRPC status code)."""
+    return _envelope(code, ERROR_CODES[code].format(*args) if args else ERROR_CODES[code])
+
+
+def _envelope(code: str, message: str) -> ToolError:
+    return ToolError(json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False))
+
+
+def denied_error(exc: Denied) -> ToolError:
+    if exc.busy:
+        return tool_error("GATEWAY_BUSY")
+    return tool_error(_DENIED_CODES.get(exc.reason, "TOOL_NOT_PERMITTED"))
+
+
+def failure_error(result) -> ToolError:
+    """The caller's error for a call that did not complete."""
+    if result.status == Status.UNCERTAIN:
+        return tool_error("OUTCOME_UNKNOWN")
+    error = result.error
+    if result.status == Status.FAILED and error is not None:
+        if error.protocol == "rest" and error.code.isdigit():
+            return tool_error("UPSTREAM_HTTP_ERROR", error.code)
+        if error.protocol == "grpc" and error.code.isupper() and error.code.replace("_", "").isalpha():
+            return tool_error("UPSTREAM_GRPC_ERROR", error.code)
+        code = _STATUS_CODES.get((error.protocol, error.code))
+        if code == "UPSTREAM_TOOL_ERROR" and error.message:
+            return _envelope(code, error.message)       # the tool's own text, already past the guardrails
+        if code is not None:
+            return tool_error(code)
+        if result.reason == "not_sent":
+            return tool_error("NOT_SENT")
+    return tool_error("UPSTREAM_INVOCATION_FAILED")
 
 
 def _caller() -> tuple[str, dict] | None:
@@ -167,10 +273,10 @@ class CoreTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         runtime = self._runtime
         if not runtime.state.ready:
-            raise ToolError(NOT_READY)
+            raise tool_error("GATEWAY_NOT_READY")
         caller = _caller()
         if caller is None:
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         principal, claims = caller
         state = runtime.state
 
@@ -186,11 +292,11 @@ class CoreTool(Tool):
         try:
             result = await dispatcher.call(principal, self._capability, arguments, check=at_send)
         except Denied as exc:
-            raise ToolError(NOT_PERMITTED) from exc
+            raise denied_error(exc) from exc
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            raise ToolError(FAILED) from exc
+            raise tool_error("UPSTREAM_INVOCATION_FAILED") from exc
         if self._capability.startswith("rest:"):
             return _rest_result(result)
         if self._capability.startswith("grpc:"):
@@ -200,13 +306,9 @@ class CoreTool(Tool):
             try:
                 content = _CONTENT.validate_python(value.get("content", []))
             except ValueError as exc:
-                raise ToolError(FAILED) from exc
+                raise tool_error("RESULT_INVALID") from exc
             return ToolResult(content=content, structured_content=value.get("structuredContent"))
-        if result.status == Status.FAILED and result.error is not None and result.error.protocol == "mcp" \
-                and result.error.code == "tool_error":
-            # The upstream tool's own text, after the guardrails; the fixed text if it had none.
-            raise ToolError(result.error.message or TOOL_ERROR)
-        raise ToolError(FAILED)
+        raise failure_error(result)
 
 
 def _rest_result(result) -> ToolResult:
@@ -224,10 +326,7 @@ def _rest_result(result) -> ToolResult:
         else:
             text = f"HTTP {value.get('status')} with no body"
         return ToolResult(content=[TextContent(type="text", text=text)], structured_content=value)
-    if result.status == Status.FAILED and result.error is not None and result.error.protocol == "rest" \
-            and result.error.code.isdigit():
-        raise ToolError(HTTP_ERROR.format(result.error.code))
-    raise ToolError(FAILED)
+    raise failure_error(result)
 
 
 def _grpc_result(result) -> ToolResult:
@@ -239,10 +338,7 @@ def _grpc_result(result) -> ToolResult:
         return ToolResult(content=[TextContent(type="text", text=json.dumps(value.get("message", {}),
                                                                          ensure_ascii=False))],
                           structured_content=value)
-    if result.status == Status.FAILED and result.error is not None and result.error.protocol == "grpc" \
-            and result.error.code.isupper():
-        raise ToolError(GRPC_ERROR.format(result.error.code))
-    raise ToolError(FAILED)
+    raise failure_error(result)
 
 
 SEARCH_TOOL = "omnilink_search"
@@ -258,11 +354,11 @@ class SearchTool(Tool):
         from .optimize import MAX_RESULTS, compact_description, compact_schema, search
         listing = await self._provider._granted()
         if listing is None:
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         query = arguments.get("query", "")
         limit = arguments.get("limit", 10)
         if not isinstance(query, str) or isinstance(limit, bool) or not isinstance(limit, int):
-            raise ToolError(NOT_PERMITTED)
+            raise tool_error("TOOL_NOT_PERMITTED")
         limit = max(1, min(limit, MAX_RESULTS))
         entries = {name: c for name, c in listing}
         found = search([(name, c.description or "") for name, c in listing], query[:256], limit)
@@ -282,15 +378,49 @@ class CallTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         name, inner = arguments.get("name"), arguments.get("arguments", {})
         if not isinstance(name, str) or not isinstance(inner, dict):
-            raise ToolError(NOT_PERMITTED)
+            self._provider.refused(name, "malformed call")
+            raise tool_error("TOOL_NOT_PERMITTED")
         try:
             _, names = await self._provider._names()
         except ExposureError as exc:
-            raise ToolError(NOT_PERMITTED) from exc
+            self._provider.refused(name, COLLISION)
+            raise tool_error("TOOL_NOT_PERMITTED") from exc
         capability = names.get(name)
         if capability is None:
-            raise ToolError(NOT_PERMITTED)
+            self._provider.refused(name, UNKNOWN)
+            raise tool_error("TOOL_NOT_PERMITTED")
         return await self._provider._tool(capability, name).run(inner)
+
+
+def _names_a_tool(name: str) -> bool:
+    if _NAME.fullmatch(name):
+        namespace, separator, tool = name.partition("__")
+        return bool(separator and tool and NAMESPACE.fullmatch(namespace))
+    try:
+        parse_capability(name)
+    except CapabilityError:
+        return False
+    return True
+
+
+class RefusedCalls(Middleware):
+    """Audits a ``tools/call`` whose name is no tool: FastMCP refuses it itself."""
+
+    def __init__(self, provider: CoreProvider):
+        self.provider = provider
+
+    async def on_call_tool(self, context, call_next):
+        try:
+            return await call_next(context)
+        except NotFoundError:
+            name = context.message.name
+            try:
+                await self.provider._names()
+            except ExposureError:
+                self.provider.refused(name, COLLISION)
+            else:
+                self.provider.refused(name, UNKNOWN)
+            raise
 
 
 class CoreProvider(Provider):
@@ -382,6 +512,17 @@ class CoreProvider(Provider):
             names, _ = exposure(registry.all_current_capabilities())
         self._names_cache = (revision, names)
         return revision, names
+
+    def refused(self, name: Any, reason: str) -> None:
+        """Audit a call that names no capability, so that never reaches the dispatcher's
+        own audited decision. The name is the caller's text: it is kept only if it has
+        the form of an exposed name or a capability ID."""
+        caller = _caller()
+        if caller is None:
+            return
+        target = name if isinstance(name, str) and _names_a_tool(name) else None
+        self.runtime.dispatcher.audit("invoke.denied", None, caller[0], None, uuid.uuid4().hex,
+                                      reason=reason, target=target)
 
     async def _names(self) -> tuple[int, dict[str, Capability]]:
         return await asyncio.to_thread(self._snapshot)
@@ -483,15 +624,55 @@ class CoreProvider(Provider):
         return None if capability is None else self._tool(capability, name)
 
 
+AUTH_FAILURES = ("malformed", "unknown", "disabled", "expired", "inactive")
+AUTH_AUDIT_INTERVAL = 60.0
+
+
+class AuthFailureAudit:
+    """``principal.auth_failed`` for a client token the data listener refuses:
+    at most one event per interval for each (reason, principal) pair, carrying in
+    ``count`` how many refusals it stands for (those held back since the last one
+    included). The token itself is never recorded, nor its hash; the principal only
+    when the token is one a principal holds (``disabled``, ``expired``). The pairs are
+    bounded by the principals, plus ``malformed`` and ``unknown`` once each.
+
+    A request without a credential is not an attempt with one, and is not audited."""
+
+    def __init__(self, runtime: Any, interval: float = AUTH_AUDIT_INTERVAL, clock=time.monotonic):
+        self.runtime, self.interval, self.clock = runtime, interval, clock
+        self._windows: dict[tuple[str, str | None], list] = {}       # key -> [opened, held]
+
+    async def refused(self, failure: str, principal: str | None) -> None:
+        key = (failure, principal)
+        now = self.clock()
+        window = self._windows.get(key)
+        if window is not None and now - window[0] < self.interval:
+            window[1] += 1
+            return
+        count = 1 + (window[1] if window else 0)
+        self._windows[key] = [now, 0]
+        fields: dict[str, Any] = {"outcome": "deny", "auth_failure": failure, "count": count}
+        if principal is not None:
+            fields["principal_id"] = principal
+        try:
+            await asyncio.to_thread(self.runtime.registry.audit.record, "principal.auth_failed", **fields)
+        except (AuditUnavailable, ValueError):  # the refusal stands whatever the audit does
+            _log.error("Could not audit a refused client token (%s)", failure)
+
+
 class CoreTokenVerifier(TokenVerifier):
     """Bearer tokens checked against the registry on every HTTP request."""
 
     def __init__(self, runtime: Any):
         super().__init__()
         self.runtime = runtime
+        self.failures = AuthFailureAudit(runtime)
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if not self.runtime.state.ready or not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH:
+        if not self.runtime.state.ready:
+            return None
+        if not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH:
+            await self.failures.refused("malformed", None)
             return None
         # Administrator tokens are never accepted here: they are not principals, and the
         # database keeps the two kinds of token hash disjoint. The ``omla_`` prefix is
@@ -499,10 +680,13 @@ class CoreTokenVerifier(TokenVerifier):
         # it keeps working.
         found = await asyncio.to_thread(self.runtime.registry.principal_for_token, hash_token(token))
         if found is None:
+            holder, failure = await asyncio.to_thread(self.runtime.registry.token_refusal, hash_token(token))
+            await self.failures.refused(failure, holder)
             return None
         principal, expires_at = found
         expires = int(expires_at.timestamp()) if expires_at else None
         if expires is not None and expires <= time.time():
+            await self.failures.refused("expired", principal)
             return None
         if not self.runtime.state.ready:          # re-checked after the lookup's await
             return None
@@ -536,7 +720,8 @@ def health_routes(runtime: Any) -> list:
 
 def build_front(runtime: Any) -> FastMCP:
     verifier = CoreTokenVerifier(runtime)
-    server = FastMCP("OmniLink", auth=verifier, providers=[CoreProvider(runtime)])
+    provider = CoreProvider(runtime)
+    server = FastMCP("OmniLink", auth=verifier, providers=[provider], middleware=[RefusedCalls(provider)])
 
     async def caller(token: str):
         # The A2A endpoints (4b-2) on this listener take the same client tokens.
@@ -551,3 +736,36 @@ def build_front(runtime: Any) -> FastMCP:
     server._additional_http_routes.extend(rest_routes(runtime, caller))
     server._additional_http_routes.extend(health_routes(runtime))
     return server
+
+
+# The only Host names the data listener answers to: FastMCP's loopback defaults
+# (127.0.0.1, localhost, ::1; any port) and nothing else.
+ALLOWED_HOSTS: list[str] = []
+ALLOWED_ORIGINS: list[str] = []
+
+
+def http_app(gateway: FastMCP, sessions: Any = None):
+    """The data listener's application: MCP at ``/mcp`` and the A2A, REST and health
+    routes, behind FastMCP's strict Host and Origin guard, with stateful MCP sessions
+    limited per principal (``sessions.SessionLimits``)."""
+    from .sessions import SessionLimits, limit_sessions
+    app = gateway.http_app(path="/mcp", transport="http", host_origin_protection=True,
+                           allowed_hosts=ALLOWED_HOSTS, allowed_origins=ALLOWED_ORIGINS)
+    return limit_sessions(app, sessions if sessions is not None else SessionLimits())
+
+
+async def serve(gateway: FastMCP, port: int, *, host: str = "127.0.0.1", tls: Any = None,
+                guard: Any = None, sessions: Any = None) -> None:
+    """Serve the data listener on loopback until cancelled. ``tls`` is the listeners'
+    TLS 1.3 context (5c-2); ``guard`` the process's connection admission; ``sessions``
+    the MCP session limits (default ``SessionLimits()``)."""
+    import uvicorn
+    import fastmcp
+    from .listeners import ConnectionGuard, serve as serve_listener
+    from .tls import uvicorn_tls
+    guard = guard if guard is not None else ConnectionGuard.for_process()
+    config = uvicorn.Config(http_app(gateway, sessions), host=host, port=port, lifespan="on",
+                            timeout_graceful_shutdown=2,
+                            log_level=fastmcp.settings.log_level.lower(), **guard.options(uvicorn_tls(tls)))
+    _log.info("Serving MCP on http%s://%s:%d/mcp", "s" if tls else "", host, port)
+    await serve_listener(config, guard)

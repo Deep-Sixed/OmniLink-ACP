@@ -84,7 +84,10 @@ class SecretFiles:
     """One ``0600`` file per binding in a ``0700`` directory beside the database."""
 
     def __init__(self, database: str | os.PathLike):
-        self.directory = Path(str(database) + ".credentials")
+        # Absolute (links kept as named), so the stored path never depends on the working directory; files
+        # are found by binding ID in this directory, never by a row's stored path, so a
+        # database restored elsewhere uses its own (restored) secrets.
+        self.directory = Path(os.path.abspath(os.fspath(database)) + ".credentials")
 
     def _ready(self) -> Path:
         self.directory.mkdir(mode=0o700, exist_ok=True)
@@ -182,7 +185,11 @@ class PrincipalCredential:
     def headers(self) -> dict[str, str]:
         if self.binding.secret_ref is not None:
             raise UpstreamError("a vault credential is read in the preflight, before the session")
-        return self._header(self.files.read(self.binding.secret_file))
+        try:
+            path = self.files.path_for(self.binding.id)
+        except CredentialError as exc:
+            raise UpstreamError("the principal's credential is not available") from exc
+        return self._header(self.files.read(path))
 
     def require_own(self, namespace: str) -> None:
         """For a vault binding: the source is enabled and the reference is the bound
@@ -300,7 +307,7 @@ class PrincipalCredentials:
             if previous is not None:
                 conn.execute("UPDATE principal_credentials SET state = 'revoked', reason = 'replaced',"
                              " updated_at = ? WHERE id = ?", (now(), previous["id"]))
-                replaced = previous["secret_file"]
+                replaced = previous["id"] if previous["secret_file"] else None
             conn.execute("INSERT INTO principal_credentials (id, principal_id, upstream_id, upstream_revision,"
                          " header, scheme, secret_file, secret_ref, state, set_by, created_at, updated_at)"
                          " VALUES (?,?,?,?,?,?,?,?, 'active', ?, ?, ?)",
@@ -313,7 +320,7 @@ class PrincipalCredentials:
                              credential=binding_id, source="file" if secret_ref is None else "vault",
                              admin_id=set_by)
         if replaced:
-            self.files.remove(replaced)
+            self.files.remove(self.files.path_for(replaced))
 
     def revoke(self, binding_id: str, reason: str, *, by: str | None = None, authorize=None) -> bool:
         """Revoke an active binding. ``authorize(conn)``, when given, runs inside the
@@ -332,7 +339,7 @@ class PrincipalCredentials:
                              upstream_id=row["upstream_id"], credential=binding_id, reason=reason[:100],
                              admin_id=by)
         if row["secret_file"]:
-            self.files.remove(row["secret_file"])
+            self.files.remove(self.files.path_for(binding_id))
         return True
 
 

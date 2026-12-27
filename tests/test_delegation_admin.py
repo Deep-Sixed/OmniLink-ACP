@@ -644,6 +644,8 @@ async def test_no_response_carries_a_token_a_path_a_verifier_or_a_state(tmp_path
 async def test_the_endpoints_show_the_gateway_and_the_upstream_gateways_it_fronts(tmp_path):
     endpoints = Endpoints(issuer='https://acp.example.test', public=True, data_port=8790, admin_port=8791,
                           grpc_port=None, redirect_hosts=('chatgpt.com', 'claude.ai'),
+                          redirect_uris=('https://staging.perplexity.ai/rest/connections/oauth_callback',),
+                          client_metadata_hosts=('www.perplexity.ai',),
                           principal_hints=(('chatgpt.com', 'alice'),))
     async with console(tmp_path, endpoints=endpoints) as c:
         data = (await c.get('/endpoints')).json()
@@ -656,6 +658,8 @@ async def test_the_endpoints_show_the_gateway_and_the_upstream_gateways_it_front
         assert data['local'] == {'mcp': 'http://127.0.0.1:8790/mcp', 'management': 'http://127.0.0.1:8791/api/v1',
                                  'dashboard': 'http://127.0.0.1:8791/dashboard/', 'grpc': None}
         assert data['redirect_hosts'] == ['chatgpt.com', 'claude.ai']
+        assert data['redirect_uris'] == ['https://staging.perplexity.ai/rest/connections/oauth_callback']
+        assert data['client_metadata_hosts'] == ['www.perplexity.ai']
         assert data['principal_hints'] == [{'host': 'chatgpt.com', 'principal': 'alice'}]
         upstream = c.w.runtime.registry.active_upstream('cb')
         assert data['upstream_gateways'] == [{'namespace': 'cb', 'upstream_id': upstream.id, 'revision': 1,
@@ -692,7 +696,11 @@ async def browsing(tmp_path, *, bridge_kwargs=None):
                           'viewer': w.runtime.admins.create('watcher', 'viewer')}
         port = free_port()
         server = asyncio.create_task(serve_management(w.runtime, sock=bind(port),
-                                                      endpoints=Endpoints(issuer=settings.issuer)))
+                                                      endpoints=Endpoints(
+            issuer=settings.issuer, redirect_hosts=('chatgpt.com',),
+            redirect_uris=('https://staging.perplexity.ai/rest/connections/oauth_callback',),
+            client_metadata_hosts=('www.perplexity.ai',),
+            principal_hints=(('staging.perplexity.ai', 'alice'),))))
         base = f'http://127.0.0.1:{port}/dashboard/'
         try:
             async with httpx.AsyncClient() as http:
@@ -789,6 +797,7 @@ async def test_the_link_form_offers_the_desktop_and_browser_scopes_unticked(tmp_
                 'browser:observe', 'browser:act'} <= set(offered)
         assert not ADMINISTRATIVE & set(offered)                  # first requested offline only
         assert [s for s, ticked in offered.items() if ticked] == ['computer:read']
+        assert await c.page.locator('#link-scopes-unknown').count() == 0               # a first link holds nothing
         await c.page.fill('#link-devices', 'local')
         # The pinned ContextBridge knows these two; it refuses to register a scope it does not know.
         for scope in ('desktop:app_capture', 'desktop:lock'):
@@ -815,6 +824,7 @@ async def test_a_relink_from_the_dashboard_keeps_a_scope_the_form_does_not_list(
         offered = await _open_link_form(c)
         assert sorted(s for s, ticked in offered.items() if ticked) == held       # all it holds, and nothing new
         assert ADMINISTRATIVE & set(offered) == {'logs:read'}
+        assert await c.page.locator('#link-scopes-unknown').count() == 0
         address, requested = await _submit_link_form(c)
         assert requested == held
         page = await w.bridge.approve(address, scopes=held)
@@ -827,6 +837,18 @@ async def test_a_relink_from_the_dashboard_keeps_a_scope_the_form_does_not_list(
         _, requested = await _submit_link_form(c)
         assert requested == ['computer:read', 'desktop:lock']
 
+        # Its token file damaged, what it holds is unknown: the form says so instead of dropping it silently.
+        active = w.runtime.store.query_one("SELECT token_file FROM delegations WHERE state = 'active'")
+        Path(active['token_file']).write_text('damaged')
+        await c.go('overview')
+        await c.go('delegations')
+        assert await c.page.get_attribute(_row('cb', 'alice'), 'data-state') == 'broken'
+        offered = await _open_link_form(c)
+        assert [s for s, ticked in offered.items() if ticked] == ['computer:read']
+        warning = await c.page.inner_text('#link-scopes-unknown')
+        assert 'cannot tell which scopes' in warning and 'omnilink-admin delegate --scope' in warning
+        assert not [m for m in c.messages if 'pageerror' in m]
+
 
 @browser_test
 async def test_the_dashboard_shows_the_endpoints_and_the_upstream_gateway(tmp_path):
@@ -835,6 +857,10 @@ async def test_the_dashboard_shows_the_endpoints_and_the_upstream_gateway(tmp_pa
         await c.go('endpoints')
         text = await c.page.inner_text('main')
         assert '/delegation/callback' in text and 'Upstream gateways' in text
+        assert 'chatgpt.com (any path)' in text
+        assert 'www.perplexity.ai (metadata documents' in text
+        uri_row = c.page.locator('tr', has_text='https://staging.perplexity.ai/rest/connections/oauth_callback')
+        assert 'alice' in await uri_row.inner_text()
         assert await c.page.locator('tr[data-gateway="cb"]').count() == 1
         assert w.bridge.resource in await c.page.inner_text('tr[data-gateway="cb"]')
         await c.page.click('tr[data-gateway="cb"] button')         # Manage delegations →

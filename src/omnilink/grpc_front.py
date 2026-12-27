@@ -242,6 +242,8 @@ class GRPCFront:
             failure = _closed(exc)
             await context.abort(failure.code, failure.message)
         except Denied as exc:
+            if exc.busy:
+                await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "the gateway is busy; retry later")
             if "do not match" in exc.reason:
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "the request does not match the method's schema")
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, "the call was refused")

@@ -1,55 +1,60 @@
 # Working on OmniLink ACP
 
-Instructions for AI assistants and other contributors.
+Instructions for every AI assistant and other contributor.
 
-## This repository is public
+All general development happens in this repository: features, fixes, refactoring, tests,
+documentation and dependency updates. It is **public**. A separate downstream repository
+holds the maintainer's own deployment and imports this one's milestones. Nothing flows
+automatically from downstream to here.
 
-General development happens here: features, fixes, tests and routine CI. A separate
-private deployment repository takes in tagged milestones from this one. Changes never
-flow automatically in the other direction.
+## The flow
 
-Never put any of these in code, tests, commit messages, branch names or pull requests:
+1. Branch from the latest `main`. One branch and one pull request per change.
+2. Run the tests for what you changed, then open a pull request against `main`.
+3. The `gateway` workflow must pass: `test-local` and `test-core`, on Python 3.12, 3.13
+   and 3.14.
+4. The maintainer reviews and merges.
+5. For a milestone, the maintainer tags `vX.Y.Z` on `main` and publishes a GitHub Release
+   for it. Only a plain `vX.Y.Z` tag is imported downstream. A pre-release uses a suffix,
+   such as `v1.2.0-rc.1`, and is not imported.
 
-- credentials, tokens or keys, including expired ones;
-- real host names, addresses, device names, user names or email addresses;
-- production configuration, or details of private repositories and deployments.
+## Rules
 
-Use placeholders such as `gateway.example.com`, `127.0.0.1` and `alice`.
+- **Never push to `main`**, and never merge, tag or publish a release unless the maintainer
+  asks for it.
+- **Never merge with failing, cancelled or missing checks**, and never skip, disable or
+  weaken a test to get them green.
+- **Everything here is public:** code, tests, branch names, commit messages, pull requests
+  and comments. Never include:
+  - credentials, tokens or keys, even expired ones;
+  - real host, device, domain or user names, addresses or email addresses;
+  - production configuration, deployment details, or text copied from a private
+    repository.
 
-## Workflow
+  Use placeholders such as `desktop`, `workstation`, `alice`, `127.0.0.1` and
+  `gateway.example.com`.
+- **Never push a branch from a private repository here.** It carries that repository's
+  history. Apply only the change itself, on a fresh branch from `main`, and check every
+  line first.
+- **Security fixes:** do not describe an unfixed vulnerability in a public issue, commit
+  or pull request, and do not push a fix for one without the maintainer's go-ahead.
+  Pushing any branch makes the problem public, and running gateways may need the fix
+  first. Tell the maintainer privately.
+- **Database migrations:** never edit a migration in `src/omnilink/core/store.py` that is
+  already on `main`, not even its comments. Add a new one.
+- Add tests with a change in behaviour, and update the documentation it affects.
 
-1. Branch from the latest `main`. Use one branch and one pull request per change.
-2. Run the tests for what you changed, then open a pull request. Do not push to `main`,
-   even though a commit that has passed CI could be pushed there.
-3. All six CI jobs must pass: `test-core` and `test-local` on Python 3.12, 3.13 and 3.14.
-   Never skip, disable or weaken a test to get there.
-4. Merge only when the owner asks you to.
-
-The owner decides when a milestone is ready and tags it. Do not create tags or releases
-unless asked.
-
-## Security fixes
-
-Do not describe an unfixed vulnerability in a public issue, commit or pull request, and
-do not push a fix for one without the owner's go-ahead. Pushing any branch makes the
-problem public, and running gateways may need the fix first.
-
-## Tests
+## Running the tests
 
 Use Linux and Python 3.12 to 3.14, in a virtual environment:
 
 ```sh
-python -m pip install -e '.[test]'
+python -m pip install -e '.[test,browser]'
+python -m playwright install chromium
 npm ci --prefix tests/interop --ignore-scripts
-python -m pytest -q tests/test_core.py
+python -m pytest -q
 ```
 
-Browser tests also need `.[browser]` and `python -m playwright install chromium`.
-Sandbox tests need `bwrap`, and vault tests need the OpenBao and Vault binaries.
-Tests that lack a tool they need may be skipped, so check the skip count before
-calling a run complete. [The CI workflow](.github/workflows/ci.yml) shows the full setup.
-
-## Database migrations
-
-Never edit a migration in `src/omnilink/core/store.py` that is already on `main`, not
-even its comments. Add a new one.
+Tests that need bubblewrap, OpenBao, Vault, Node or a browser are skipped when these are
+missing, so check the skip count before calling a run complete. CI runs them all;
+[the workflow](.github/workflows/ci.yml) shows the setup.

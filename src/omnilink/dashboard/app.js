@@ -1745,12 +1745,18 @@
             '(Delegations).'}),
           el('li', {text: 'After grants change, refresh the client\'s tool list (in ChatGPT: Settings → Apps → the ' +
             'connector → Refresh tools).'})),
-        lede('A client\'s redirect host must be allowed with --oauth-redirect-host; a hint preselects its principal ' +
-             'on the consent page (--oauth-principal-hint).'),
-        table(['Allowed redirect host', 'Principal preselected'], data.redirect_hosts.map(h => {
-          const hint = data.principal_hints.find(x => x.host === h);
-          return el('tr', {}, el('td', {class: 'mono', text: h}), el('td', {text: hint ? hint.principal : '—'}));
-        }), 'Only loopback redirects are allowed.')));
+        lede('A client\'s redirect host must be allowed with --oauth-redirect-host, or each of its redirect URIs ' +
+             'with --oauth-redirect-uri; a hint preselects its principal on the consent page (--oauth-principal-hint).'),
+        table(['Allowed redirect', 'Principal preselected'],
+          data.redirect_hosts.map(h => ({text: h + ' (any path)', host: h}))
+            .concat((data.redirect_uris || []).map(u => ({text: u, host: new URL(u).hostname})))
+            .concat((data.client_metadata_hosts || []).map(h => ({
+              text: h + ' (metadata documents: redirects as each document declares)', host: h})))
+            .map(r => {
+              const hint = data.principal_hints.find(x => x.host === r.host);
+              return el('tr', {}, el('td', {class: 'mono', text: r.text}),
+                el('td', {text: hint ? hint.principal : '—'}));
+            }), 'Only loopback redirects are allowed.')));
     }
     content.append(el('div', {class: 'section'}, el('h2', {text: 'Upstream gateways'})));
     content.append(table(['Upstream', 'Kind', 'Public resource', 'Revision', 'Active delegations', ''],
@@ -1930,6 +1936,12 @@
     const wanted = new Set(current && current.scopes.length ? current.scopes : ['computer:read']);
     // Every scope the delegation holds is offered, listed above or not, so a re-link never drops one silently.
     const offered = [...new Set([...SCOPES, ...wanted])];
+    // An unreadable token file leaves the scopes unknown: say so, as what is ticked is then only the default.
+    const unknown = current && !current.scopes.length ? el('p', {class: 'callout', id: 'link-scopes-unknown',
+      text: 'OmniLink cannot tell which scopes the current delegation holds, for example because its token file is ' +
+            'missing or damaged. Only the default, computer:read, is ticked: tick every scope this principal still ' +
+            'needs, as the approval replaces the current delegation. An administrative scope not listed here is ' +
+            'requested with omnilink-admin delegate --scope.'}) : null;
     const result = el('div', {id: 'link-result'});
     const form = el('form', {class: 'inline', id: 'link-form', autocomplete: 'off', onsubmit: async (event) => {
       event.preventDefault();
@@ -1945,7 +1957,7 @@
       lede('OmniLink lets this principal name only these devices. The upstream\'s owner then approves in the ' +
            'upstream\'s consent page, choosing what the upstream allows; the approval replaces the current ' +
            'delegation, if any. Nothing is granted until then.'),
-      form, result);
+      unknown, form, result);
     box.id = 'link-card';
     main().append(box);
   }

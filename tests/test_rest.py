@@ -539,7 +539,7 @@ async def test_mcp_clients_call_rest_operations_by_their_display_names(tmp_path)
                     result = await c.call_tool('billing__getItem', {'path': {'id': '7'}})
                     assert json.loads(result.content[0].text)['path'] == '/api/items/7'
                     assert result.structured_content['status'] == 200
-                    with pytest.raises(ToolError, match='not permitted'):
+                    with pytest.raises(ToolError, match='INVALID_ARGUMENTS'):
                         await c.call_tool('billing__createItem', {'body': {'name': 'pen'}})
                     with pytest.raises(ToolError, match='not permitted'):
                         await c.call_tool('billing__deleteItem', {'path': {'id': '7'}})

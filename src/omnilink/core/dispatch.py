@@ -32,6 +32,13 @@ trailers before it once a trailer was seen), and re-authorized at every event
 boundary. A stream is completed exactly when its ``END`` event has been delivered.
 Input streams are validated in the same way (kind, JSON, order, size, aggregate,
 pre-invoke guardrails); an invalid input stops the call and cancels the upstream.
+
+**A caller that goes away.** A call that reached the send boundary always records its
+outcome. Some callers (the MCP server, through an anyio cancel scope) cancel the task
+again at every await until it ends, so the bounded cleanup after a cancellation runs in
+a shielded scope; a further ``task.cancel()`` can still cut it short, and the outcome is
+then recorded with the cancellation unconfirmed. ``stop`` does the same for the calls in
+flight when the gateway stops, before the audit log closes.
 """
 from __future__ import annotations
 
@@ -45,6 +52,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 
+import anyio
 import jsonschema
 import referencing
 import referencing.exceptions
@@ -79,12 +87,21 @@ def correlation(value: str | None) -> str | None:
 __all__ = ["Denied", "Dispatcher", "Prepared", "StreamClosed", "same_authority", "validate_against"]
 
 
+# The reason of a call refused by bounded admission (5c-1): the gateway is busy,
+# not the caller unauthorized, so front ends tell the client to retry.
+CAPACITY = "too many calls in flight"
+
+
 class Denied(Exception):
     """The call was refused before reaching the upstream."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+    @property
+    def busy(self) -> bool:
+        return self.reason == CAPACITY
 
 
 class StreamClosed(Exception):
@@ -155,6 +172,10 @@ class Dispatcher:
         self.adapters = dict(adapters)
         self._in_flight = 0
         self._per_principal: dict[str, int] = {}
+        # Calls at or past the send boundary whose outcome is not recorded yet, each with
+        # its task (None for a stream, which belongs to its consumer).
+        self._open: dict[int, tuple[Prepared, asyncio.Task | None]] = {}
+        self._stopping = False
         hooks = list(hooks)
         for hook in hooks:
             Stage(hook.stage)
@@ -185,7 +206,8 @@ class Dispatcher:
 
     async def _stop(self, task: asyncio.Task) -> None:
         task.cancel()
-        done, _ = await asyncio.wait({task}, timeout=self.limits.abandon_grace)
+        with anyio.CancelScope(shield=True):
+            done, _ = await asyncio.wait({task}, timeout=self.limits.abandon_grace)
         if task in done:
             _consume(task)
         else:
@@ -440,8 +462,9 @@ class Dispatcher:
         """The one core cancellation operation, bounded by ``Limits.cancel_timeout``.
         Anything but an explicit result from the adapter is ``UNCONFIRMED``."""
         try:
-            result = await self.contained(lambda: adapter.cancel(target, request_id, upstream_ref),
-                                          self.limits.cancel_timeout)
+            with anyio.CancelScope(shield=True):
+                result = await self.contained(lambda: adapter.cancel(target, request_id, upstream_ref),
+                                              self.limits.cancel_timeout)
             return CancelResult(result)
         except asyncio.CancelledError:
             raise
@@ -484,17 +507,73 @@ class Dispatcher:
                 status = ProtocolStatus("omnilink", "not_sent")
             return Result(Status.FAILED, None, status, "not_sent")
         except TimeoutError:
-            cancel = await self.cancel(prepared)
-            return Result(Status.UNCERTAIN, reason=f"deadline exceeded; cancellation {cancel}")
+            return await self._cancelled(prepared, "deadline exceeded")
         except asyncio.CancelledError:
-            cancel = await self.cancel(prepared)
-            self.record(prepared, Result(Status.UNCERTAIN, reason=f"caller cancelled; cancellation {cancel}"))
+            cancel = CancelResult.UNCONFIRMED
+            try:
+                cancel = await self.cancel(prepared)
+            finally:
+                self.record(prepared, Result(Status.UNCERTAIN, reason=f"{self._why()}; cancellation {cancel}"))
             raise
         except Exception:
             return Result(Status.UNCERTAIN, reason="adapter error")
         return self._check_result(result, prepared.request.target.protocol)
 
+    async def _cancelled(self, prepared: Prepared, why: str, confirmed: Status = Status.UNCERTAIN) -> Result:
+        """Cancel a call the core gave up on; the outcome, for ``finish`` to record,
+        with the status ``confirmed`` if the upstream confirmed it. If the caller goes
+        away meanwhile it is recorded here."""
+        try:
+            cancel = await self.cancel(prepared)
+        except asyncio.CancelledError:
+            self.record(prepared, Result(Status.UNCERTAIN,
+                                         reason=f"{why}; cancellation {CancelResult.UNCONFIRMED}"))
+            raise
+        return Result(confirmed if cancel == CancelResult.CONFIRMED else Status.UNCERTAIN,
+                      reason=f"{why}; cancellation {cancel}")
+
+    def _undelivered(self, prepared: Prepared, result: Result) -> None:
+        """Record an outcome whose caller went away before it could be delivered."""
+        reason = f"{self._why()} before delivery"
+        self.record(prepared, Result(result.status, reason=f"{result.reason}; {reason}" if result.reason else reason))
+
+    async def _send_boundary(self, prepared: Prepared, check: Callable | None) -> None:
+        """``confirm``; a caller that goes away during it leaves a record that nothing
+        was sent, since the authorization may already be in the audit log."""
+        if self._stopping:
+            raise Denied("the gateway is stopping")
+        task = asyncio.current_task() if prepared.request.mode in (Mode.UNARY, Mode.CLIENT_STREAM) else None
+        self._open[id(prepared)] = (prepared, task)
+        try:
+            await self.confirm(prepared, check=check)
+        except asyncio.CancelledError:
+            self.record(prepared, Result(Status.CANCELLED, reason=f"{self._why()}; not_sent"))
+            raise
+        except BaseException:
+            self._open.pop(id(prepared), None)
+            raise
+
+    def _why(self) -> str:
+        return "gateway stopping" if self._stopping else "caller cancelled"
+
+    async def stop(self, timeout: float) -> None:
+        """Send nothing more, cancel the calls in flight and wait, at most ``timeout``,
+        for their outcomes; then record what is left as uncertain. Called while the
+        audit log is still open."""
+        self._stopping = True
+        calls = {task for _, task in self._open.values() if task not in (None, asyncio.current_task())}
+        for task in calls:
+            task.cancel()
+        if calls:
+            await asyncio.wait(calls, timeout=timeout)
+        for prepared, _ in list(self._open.values()):
+            self.record(prepared, Result(Status.UNCERTAIN,
+                                         reason=f"gateway stopping; cancellation {CancelResult.UNCONFIRMED}"))
+
     def record(self, prepared: Prepared, result: Result) -> None:
+        """The outcome of a call that reached the send boundary, once."""
+        if self._open.pop(id(prepared), None) is None:
+            return                    # already recorded by ``stop``
         r = prepared.request
         self.audit("invoke.result", r.target.upstream_id, r.principal_id, r.capability_id, r.request_id,
                    status=str(result.status), reason=result.reason or None, mode=str(r.mode),
@@ -503,19 +582,24 @@ class Dispatcher:
     async def finish(self, prepared: Prepared, result: Result) -> Result:
         """Output validation and post-invoke guardrails, then the audit record."""
         r = prepared.request
-        if result.status == Status.COMPLETED and result.value_json is not None:
-            try:
-                validate_against(prepared.output_schema, result.value_json, "result")
-                value = await self.post_hooks(r, result.value_json, prepared.output_schema, "result",
-                                              self.limits.max_result_bytes)
-                result = Result(Status.COMPLETED, value, result.error) if value is not None else \
-                    Result(Status.FAILED, None, ProtocolStatus("omnilink", "result_withheld"), "result withheld by guardrail")
-            except Denied:
-                result = Result(Status.FAILED, None, ProtocolStatus("omnilink", "output_invalid"),
-                                "result does not match the output schema")
-        if result.error is not None and result.error.protocol != INTERNAL_PROTOCOL:
-            result = Result(result.status, result.value_json, await self.release_status(r, result.error),
-                            result.reason)
+        obtained = result
+        try:
+            if result.status == Status.COMPLETED and result.value_json is not None:
+                try:
+                    validate_against(prepared.output_schema, result.value_json, "result")
+                    value = await self.post_hooks(r, result.value_json, prepared.output_schema, "result",
+                                                  self.limits.max_result_bytes)
+                    result = Result(Status.COMPLETED, value, result.error) if value is not None else \
+                        Result(Status.FAILED, None, ProtocolStatus("omnilink", "result_withheld"), "result withheld by guardrail")
+                except Denied:
+                    result = Result(Status.FAILED, None, ProtocolStatus("omnilink", "output_invalid"),
+                                    "result does not match the output schema")
+            if result.error is not None and result.error.protocol != INTERNAL_PROTOCOL:
+                result = Result(result.status, result.value_json, await self.release_status(r, result.error),
+                                result.reason)
+        except asyncio.CancelledError:
+            self._undelivered(prepared, obtained)
+            raise
         self.record(prepared, result)
         return result
 
@@ -550,7 +634,7 @@ class Dispatcher:
         prepared = await self.prepare(principal_id, capability_id, arguments, mode=Mode.UNARY, **options)
         self._admit(prepared)
         try:
-            await self.confirm(prepared, check=check)
+            await self._send_boundary(prepared, check)
             result = await self.guarded(prepared, lambda: prepared.adapter.unary(prepared.request))
             return await self.finish(prepared, result)
         finally:
@@ -563,8 +647,8 @@ class Dispatcher:
         if self._in_flight >= self.limits.max_in_flight or \
                 self._per_principal.get(principal, 0) >= self.limits.max_in_flight_per_principal:
             self.audit("invoke.denied", None, principal, prepared.request.capability_id,
-                       prepared.request.request_id, reason="too many calls in flight", mode=str(prepared.request.mode))
-            raise Denied("too many calls in flight")
+                       prepared.request.request_id, reason=CAPACITY, mode=str(prepared.request.mode))
+            raise Denied(CAPACITY)
         self._in_flight += 1
         self._per_principal[principal] = self._per_principal.get(principal, 0) + 1
 
@@ -583,16 +667,20 @@ class Dispatcher:
         state: dict[str, str] = {}
         wrapped = self._inputs(prepared, inputs, state)
         self._admit(prepared)
+        result = None
         try:
-            await self.confirm(prepared, check=check)
+            await self._send_boundary(prepared, check)
             result = await self.guarded(prepared, lambda: prepared.adapter.client_stream(prepared.request, wrapped))
         finally:
             self._release(prepared)
-            await self._close(wrapped)
+            try:
+                await self._close(wrapped)
+            except asyncio.CancelledError:
+                if result is not None:
+                    self._undelivered(prepared, result)
+                raise
         if "error" in state:
-            cancel = await self.cancel(prepared)
-            status = Status.CANCELLED if cancel == CancelResult.CONFIRMED else Status.UNCERTAIN
-            result = Result(status, reason=f"{state['error']}; cancellation {cancel}")
+            result = await self._cancelled(prepared, state["error"], confirmed=Status.CANCELLED)
         return await self.finish(prepared, result)
 
     async def stream(self, principal_id: str, capability_id: str, arguments: Any, *,
@@ -697,7 +785,7 @@ class Dispatcher:
         r = prepared.request
         self._admit(prepared)
         try:
-            await self.confirm(prepared, check=check)    # the send boundary, at the first request for an event
+            await self._send_boundary(prepared, check)    # the send boundary, at the first request for an event
         except BaseException:
             self._release(prepared)
             raise
@@ -791,21 +879,26 @@ class Dispatcher:
             if not ended and failure is None:
                 failure = StreamClosed(Status.UNCERTAIN, reason)
         finally:
-            if source is not None:
-                await self._close(source)
-            if wrapped is not None:
-                await self._close(wrapped)
-            if ended:
-                self.record(prepared, Result(Status.COMPLETED))
-            elif failure is not None and failure.status == Status.FAILED:
-                self.record(prepared, Result(Status.FAILED, reason=failure.reason))
-            else:
-                why = failure.reason if failure else reason
-                cancel = await self.cancel(prepared)
-                status = Status.CANCELLED if cancel == CancelResult.CONFIRMED else Status.UNCERTAIN
-                if failure is not None:
-                    failure = StreamClosed(status, f"{why}; cancellation {cancel}")
-                self.record(prepared, Result(status, reason=f"{why}; cancellation {cancel}"))
+            not_sent = failure is not None and failure.status == Status.FAILED
+            cancel = CancelResult.UNCONFIRMED
+            try:
+                if source is not None:
+                    await self._close(source)
+                if wrapped is not None:
+                    await self._close(wrapped)
+                if not ended and not not_sent:
+                    cancel = await self.cancel(prepared)
+            finally:
+                if ended:
+                    self.record(prepared, Result(Status.COMPLETED))
+                elif not_sent:
+                    self.record(prepared, Result(Status.FAILED, reason=failure.reason))
+                else:
+                    why = failure.reason if failure else reason
+                    status = Status.CANCELLED if cancel == CancelResult.CONFIRMED else Status.UNCERTAIN
+                    if failure is not None:
+                        failure = StreamClosed(status, f"{why}; cancellation {cancel}")
+                    self.record(prepared, Result(status, reason=f"{why}; cancellation {cancel}"))
         if failure is not None:
             raise failure
 
@@ -814,7 +907,8 @@ class Dispatcher:
         if aclose is None:
             return
         try:
-            await self.contained(aclose, self.limits.cancel_timeout)
+            with anyio.CancelScope(shield=True):
+                await self.contained(aclose, self.limits.cancel_timeout)
         except asyncio.CancelledError:
             raise
         except Exception:
