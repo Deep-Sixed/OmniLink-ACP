@@ -1,4 +1,4 @@
-# mcpfs bridge (experimental)
+# Shell access with the MCPFS bridge
 
 Mount an OmniLink principal's tools as shell commands with
 [mcpfs](https://github.com/openai/mcpfs), which cannot sign in with OAuth, refresh a
@@ -7,9 +7,10 @@ those three things and relays everything else:
 
     shell command -> mcpfs (FUSE) -> bridge (stdio) -> OmniLink -> upstream
 
-It is a **prototype and a client**, not part of the gateway or of the `omnilink-acp`
-package. OmniLink still authenticates the principal and authorizes, revokes and audits
-every call. mcpfs itself is described upstream as a demo, not production ready.
+The bridge runs on the client. Install it separately from the `omnilink-acp` package.
+OmniLink authenticates the principal, enforces grants and revocations, and audits
+each call. The upstream mcpfs project describes its software as a demo.
+See the [qualification results and deployment limits](qualification.md).
 
 ## Setup
 
@@ -100,10 +101,12 @@ MCPFS_TOOL_TIMEOUT=360 mcpfs-fusefs mount stdio:// /mnt/omnilink -- python /path
   Linux, which is the default: `wsl.exe -u root` asks for no password, and Windows drives
   are open to all accounts. Turn off `interop` and `automount` in `/etc/wsl.conf` of a distribution
   that agents use.
+- An agent whose sandbox hides the home folder, such as Antigravity CLI, needs `mcpfs-fusefs` outside it. The tools
+  on the mount run that program, and otherwise fail with "No such file or directory" before anything is sent.
 - Only messages answering a request are relayed: there is no listening stream, so
   notifications such as `tools/list_changed` do not reach the client.
 - Tested on Linux with mcpfs over FUSE at the commit above. On WSL 2, tested
-  with read-only tools and a local gateway. Not tested: virtio-fs, or a gateway behind a
-  public tunnel.
-- [qualification.md](qualification.md) has the threat model, the gates still to pass and
-  the results so far.
+  with a local gateway, and with a real computer through a gateway behind a public tunnel.
+  Not tested: virtio-fs.
+- [qualification.md](qualification.md) has the threat model, the gates, their results
+  and what those do not cover.

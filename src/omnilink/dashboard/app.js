@@ -1745,12 +1745,18 @@
             '(Delegations).'}),
           el('li', {text: 'After grants change, refresh the client\'s tool list (in ChatGPT: Settings → Apps → the ' +
             'connector → Refresh tools).'})),
-        lede('A client\'s redirect host must be allowed with --oauth-redirect-host; a hint preselects its principal ' +
-             'on the consent page (--oauth-principal-hint).'),
-        table(['Allowed redirect host', 'Principal preselected'], data.redirect_hosts.map(h => {
-          const hint = data.principal_hints.find(x => x.host === h);
-          return el('tr', {}, el('td', {class: 'mono', text: h}), el('td', {text: hint ? hint.principal : '—'}));
-        }), 'Only loopback redirects are allowed.')));
+        lede('A client\'s redirect host must be allowed with --oauth-redirect-host, or each of its redirect URIs ' +
+             'with --oauth-redirect-uri; a hint preselects its principal on the consent page (--oauth-principal-hint).'),
+        table(['Allowed redirect', 'Principal preselected'],
+          data.redirect_hosts.map(h => ({text: h + ' (any path)', host: h}))
+            .concat((data.redirect_uris || []).map(u => ({text: u, host: new URL(u).hostname})))
+            .concat((data.client_metadata_hosts || []).map(h => ({
+              text: h + ' (metadata documents: redirects as each document declares)', host: h})))
+            .map(r => {
+              const hint = data.principal_hints.find(x => x.host === r.host);
+              return el('tr', {}, el('td', {class: 'mono', text: r.text}),
+                el('td', {text: hint ? hint.principal : '—'}));
+            }), 'Only loopback redirects are allowed.')));
     }
     content.append(el('div', {class: 'section'}, el('h2', {text: 'Upstream gateways'})));
     content.append(table(['Upstream', 'Kind', 'Public resource', 'Revision', 'Active delegations', ''],

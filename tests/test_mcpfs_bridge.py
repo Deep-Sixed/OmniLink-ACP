@@ -1,4 +1,4 @@
-"""The experimental stdio bridge (clients/mcpfs-bridge), run as a client runs it: a
+"""The stdio bridge (clients/mcpfs-bridge), run as a client runs it: a
 subprocess speaking MCP on stdio, against real OmniLink listeners."""
 import asyncio
 import contextlib

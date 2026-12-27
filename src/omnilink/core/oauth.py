@@ -170,9 +170,10 @@ class OAuthState:
                          (client_id, json.dumps(metadata, sort_keys=True), now()))
             self.audit.write(conn, "oauth.client_registered", oauth_client=client_id)
 
-    def ensure_client(self, client_id: str, metadata: dict) -> None:
-        """Register or update a first-party client (the dashboard) with exactly this
-        metadata; audited only when something changes."""
+    def ensure_client(self, client_id: str, metadata: dict, reason: str = "first_party") -> None:
+        """Register or update a client with exactly this metadata: a first-party client
+        (the dashboard), or one described by a Client ID Metadata Document
+        (``metadata_document``); audited only when something changes."""
         encoded = json.dumps(metadata, sort_keys=True)
         with self.store.transaction() as conn:
             row = conn.execute("SELECT metadata FROM oauth_clients WHERE client_id = ?", (client_id,)).fetchone()
@@ -181,7 +182,7 @@ class OAuthState:
             conn.execute("INSERT INTO oauth_clients (client_id, metadata, created_at) VALUES (?,?,?)"
                          " ON CONFLICT(client_id) DO UPDATE SET metadata = excluded.metadata",
                          (client_id, encoded, now()))
-            self.audit.write(conn, "oauth.client_registered", oauth_client=client_id, reason="first_party")
+            self.audit.write(conn, "oauth.client_registered", oauth_client=client_id, reason=reason)
 
     def get_client(self, client_id: str) -> dict | None:
         row = self.store.query_one("SELECT metadata FROM oauth_clients WHERE client_id = ?", (client_id,))

@@ -44,11 +44,15 @@ credentials, a ContextBridge delegation, a URL query, or stdio `env` or `pass_en
 Set `"error_text": true` to show it (redact guardrails still apply), or `false` to
 withhold it from an upstream whose arguments or files hold a secret.
 
-## Experimental clients
+## Shell access with MCPFS
 
-[`clients/mcpfs-bridge`](clients/mcpfs-bridge/README.md) is a prototype that lets
-stdio-only MCP clients, such as mcpfs, use OmniLink. It is not part of the gateway, and
-installing `omnilink-acp` does not install it.
+On Linux, agents and scripts can use [MCPFS](clients/mcpfs-bridge/README.md)
+to discover and run OmniLink tools as shell commands. OmniLink checks permissions
+and audits each call under the mount's identity.
+
+Install the bridge separately from `omnilink-acp`. For agents that need separate
+permissions or audit trails, use a dedicated OS account and OmniLink principal
+for each agent. See the [setup and isolation limits](clients/mcpfs-bridge/qualification.md).
 
 ## Development
 
@@ -56,6 +60,11 @@ The [CI workflow](.github/workflows/ci.yml) runs the core, browser, sandbox,
 vault and cross-SDK tests on GitHub-hosted Ubuntu machines. It includes the
 system dependencies and test commands for each group. The OpenBao helpers
 under `deploy/` support integration tests and use example addresses.
+
+`omnilink-admin backup` also copies the active per-client credentials and ContextBridge
+delegation tokens beside the backup, in `0700` directories, and `omnilink-admin restore`
+puts them back. Keep a backup where only the service user can read it. Vault logins are
+not copied; both commands say how many there are.
 
 See the [collaboration contracts](docs/agent-collaboration-contracts.md)
 for the versioned JSON schemas. This project is alpha software.

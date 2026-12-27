@@ -11,6 +11,7 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .auth import ConfigError, hash_token, new_token
 from .config_sync import parse_config
@@ -116,6 +117,13 @@ def main() -> None:
     parser.add_argument("--oauth-redirect-host", action="append", default=[], metavar="HOST",
                         help="a host OAuth clients may redirect to over https (repeatable; loopback http is "
                              "always allowed)")
+    parser.add_argument("--oauth-redirect-uri", action="append", default=[], metavar="URI",
+                        help="an exact https redirect URI OAuth clients may register, for a host not allowed as a "
+                             "whole with --oauth-redirect-host (repeatable)")
+    parser.add_argument("--oauth-client-metadata-host", action="append", default=[], metavar="HOST",
+                        help="a host whose OAuth Client ID Metadata Documents OmniLink fetches, for clients whose "
+                             "client_id is such a document's https URL; their redirect URIs come from the "
+                             "document (repeatable; off by default)")
     parser.add_argument("--oauth-principal-hint", action="append", default=[], metavar="HOST=PRINCIPAL",
                         help="on the consent page, preselect PRINCIPAL for a client whose redirect URI is on HOST "
                              "(repeatable; the administrator still confirms it)")
@@ -259,15 +267,28 @@ def main() -> None:
 
     oauth_settings = None
     if args.oauth_port is not None:
-        from .oauth import OAuthSettings
+        from .oauth import OAuthSettings, normal_redirect
         if args.oauth_port in (args.port, admin_port):
             sys.exit("--oauth-port must differ from --port and --admin-port: it is an isolated listener")
         if not 60 <= args.oauth_access_seconds <= 3600:
             sys.exit("--oauth-access-seconds must be between 60 and 3600")
         hosts = tuple(h.lower() for h in args.oauth_redirect_host)
-        if any(not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", h)
-               for h in hosts):
+        if any(not _DNS_NAME.fullmatch(h) for h in hosts):
             sys.exit("--oauth-redirect-host must be a DNS host name")
+        uris = []
+        for item in args.oauth_redirect_uri:
+            parts = urlsplit(item)
+            host = (parts.hostname or "").lower()
+            if (parts.scheme.lower() != "https" or parts.username or parts.password or parts.fragment
+                    or not _DNS_NAME.fullmatch(host)):
+                sys.exit("--oauth-redirect-uri must be an https URI on a DNS host name, "
+                         "with no credentials or fragment")
+            uri = normal_redirect(item)
+            if uri not in uris:
+                uris.append(uri)
+        metadata_hosts = tuple(dict.fromkeys(h.lower() for h in args.oauth_client_metadata_host))
+        if any(not _DNS_NAME.fullmatch(h) for h in metadata_hosts):
+            sys.exit("--oauth-client-metadata-host must be a DNS host name")
         hints = []
         for item in args.oauth_principal_hint:
             host, _, principal = item.partition("=")
@@ -277,7 +298,9 @@ def main() -> None:
             if any(h == host for h, _ in hints):
                 sys.exit(f"--oauth-principal-hint names {host} more than once")
             hints.append((host, principal.strip()))
-        oauth_settings = OAuthSettings(args.oauth_port, hosts, access_seconds=args.oauth_access_seconds,
+        oauth_settings = OAuthSettings(args.oauth_port, hosts, redirect_uris=tuple(uris),
+                                       client_metadata_hosts=metadata_hosts,
+                                       access_seconds=args.oauth_access_seconds,
                                        principal_hints=tuple(hints),
                                        admin_port=admin_port, tls=http_tls is not None,
                                        public_host=args.public_host.lower() if args.public_host else None,
@@ -320,6 +343,9 @@ def main() -> None:
                           scheme="https" if http_tls is not None else "http", data_port=args.port,
                           admin_port=admin_port, grpc_port=args.grpc_port,
                           redirect_hosts=oauth_settings.redirect_hosts if oauth_settings is not None else (),
+                          redirect_uris=oauth_settings.redirect_uris if oauth_settings is not None else (),
+                          client_metadata_hosts=(oauth_settings.client_metadata_hosts
+                                                 if oauth_settings is not None else ()),
                           principal_hints=oauth_settings.principal_hints if oauth_settings is not None else ())
 
     async def serve() -> None:
