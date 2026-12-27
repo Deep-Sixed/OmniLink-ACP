@@ -274,11 +274,19 @@ class ClientAdapter:
             _remember_handshake(key, False)
             raise
         _remember_handshake(key, not _sessionless(client))
+        task = asyncio.current_task()
         try:
             yield client
         finally:
+            cancellations = task.cancelling()
             await self._close(client, name, state["outcome"])
             await self._reap(processes, name)
+            # FastMCP's disconnect suppresses a CancelledError that arrives while it
+            # waits for its session task. The caller's cancellation must not be lost: a
+            # task cancelled only once (a watcher, by Runtime.stop) would run on. AnyIO
+            # takes back its own scopes' cancellations, so any still counted is a caller's.
+            if task.cancelling() > cancellations:
+                raise asyncio.CancelledError
 
     async def discover(self) -> list[Tool]:
         await self.preflight()

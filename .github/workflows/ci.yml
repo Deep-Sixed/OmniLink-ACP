@@ -101,7 +101,8 @@ jobs:
             tests/test_mcpfs_bridge.py \
             tests/test_oauth.py \
             tests/test_optimization.py \
-            tests/test_sessions.py
+            tests/test_sessions.py \
+            tests/test_stop_discovery.py
         env:
           OMNILINK_TEST_CLIENT: '2026-07-28'
           OMNILINK_TEST_UPSTREAM: legacy
