@@ -1180,6 +1180,87 @@ async def test_cg6a_regression_c0_r03_cancellation_and_shutdown_job_drain(tmp_pa
         verify_store.close()
 
 
+async def test_cg6a_regression_background_reconcile_does_not_trip_management_job_spy_and_drains(tmp_path, monkeypatch):
+    """Deterministic regression for the background-tick vs. HTTP 413 management admission spy collision:
+    1) Running background ``Runtime.reconcile_connectors()`` concurrently with an oversized HTTP 413
+       ``POST /api/v1/clients`` does NOT increment a monkeypatched ``Runtime.job`` admission spy.
+    2) A valid ``POST /api/v1/clients`` increments the spy once.
+    3) Under the same spied ``Runtime.job``, an in-flight background ``reconcile_connectors()`` tick
+       is still tracked in ``runtime._jobs`` and drained by ``Runtime.stop()`` before closing ``Store``
+       and releasing ``InstanceLock``."""
+    rt_dir = tmp_path / "bg_spy"
+    rt_dir.mkdir()
+    setup = Setup(rt_dir)
+    setup.write(setup.config())
+    rt = setup.runtime()
+    await rt.start()
+    try:
+        root_token = rt.admins.create("root", "admin")
+        await rt.migrate(by="root")
+
+        admitted: list[int] = []
+        real_job = rt.job
+
+        def spy_job(coro):
+            admitted.append(1)
+            return real_job(coro)
+
+        monkeypatch.setattr(rt, "job", spy_job)
+        app = Management(rt, OAuthSettings(free_port())).app()
+        headers = {"Authorization": f"Bearer {root_token}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
+            # 1) Concurrent background reconciliation tick + oversized HTTP 413 request -> spy stays [].
+            bg_res, huge = await asyncio.gather(
+                rt.reconcile_connectors(),
+                api.post("/api/v1/clients", content=b'{"id": "' + b"a" * (70 << 10) + b'"}', headers=headers),
+            )
+            assert bg_res == []
+            assert huge.status_code == 413
+            assert admitted == [], "background reconcile_connectors() must not trip management Runtime.job spy"
+
+            # 2) Valid management write increments Runtime.job spy once.
+            ok = await api.post("/api/v1/clients", json={"id": "bg-spy-client", "auth_mode": "oauth"}, headers=headers)
+            assert ok.status_code == 200 and admitted == [1]
+
+        # 3) Under the exact same spy, a real retiring background tick is tracked in rt._jobs and drained on stop!
+        cred_id, cred_path = _seed_file_credential(rt.store, rt.registry, rt.credentials, "bg-spy-client", namespace="qgspy")
+        inst = rt.connectors.stage_instance("generic-mcp", "1.0.0", "bg-spy-client", state="active")
+        await rt.connectors.retire(inst["id"], by="root", run_reconcile=False)
+
+        in_io = asyncio.Event()
+        release_io = asyncio.Event()
+
+        async def pause_before_io(task_id: str, epoch: int, token: str) -> None:
+            in_io.set()
+            await release_io.wait()
+
+        rt.reconciler.hooks = ReconcileHooks(before_io=pause_before_io)
+        bg_task = asyncio.create_task(rt.reconcile_connectors())
+        await in_io.wait()
+        assert len(rt._jobs) == 1, "background reconciliation must be tracked in runtime._jobs"
+        assert admitted == [1], "background reconciliation must still not increment management Runtime.job spy"
+
+        bg_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await bg_task
+        stop_task = asyncio.create_task(rt.stop())
+        await asyncio.sleep(0.05)
+        assert not stop_task.done() and rt.store is not None and rt.lock.held
+
+        release_io.set()
+        await stop_task
+        assert rt.store is None and not rt.lock.held and not cred_path.exists()
+    finally:
+        if rt.store is not None or rt.lock.held:
+            await rt.stop()
+
+    verify_store = Store(setup.database)
+    try:
+        assert verify_store.query_one("SELECT state FROM connector_instances WHERE id = ?", (inst["id"],))["state"] == "retired"
+    finally:
+        verify_store.close()
+
+
 async def test_cg6a_regression_c0_r04_symlinked_and_permissive_secret_dir_refused(tmp_path):
     """C0-R04 regression:
     1) A symlinked <db>.credentials directory pointing to an external directory is refused,
