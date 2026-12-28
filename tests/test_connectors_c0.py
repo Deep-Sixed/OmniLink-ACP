@@ -1128,6 +1128,18 @@ async def test_cg6a_regression_c0_r03_cancellation_and_shutdown_job_drain(tmp_pa
         await t
     assert thread_finished.is_set()
 
+    async def _wait_for_stop_draining(runtime_obj, task: asyncio.Task, *, timeout: float = 5.0) -> None:
+        """Synchronize deterministically until ``Runtime.stop()`` has cancelled watchers
+        and is parked draining ``runtime_obj._jobs``."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not (runtime_obj._stopping and not runtime_obj._tasks):
+            assert not task.done(), "Runtime.stop() finished before draining in-flight jobs"
+            if loop.time() >= deadline:
+                raise TimeoutError("timed out waiting for Runtime.stop() to reach job-drain barrier")
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
     # Part 2: Synchronized Runtime.stop() while reconcile_connectors() is mid-flight drains before close/unlock!
     rt_dir = tmp_path / "shutdown_drain"
     rt_dir.mkdir()
@@ -1135,6 +1147,10 @@ async def test_cg6a_regression_c0_r03_cancellation_and_shutdown_job_drain(tmp_pa
     setup.write(setup.config())
     rt = setup.runtime()
     await rt.start()
+    in_io = asyncio.Event()
+    release_io = asyncio.Event()
+    reconcile_task: asyncio.Task | None = None
+    stop_task: asyncio.Task | None = None
     try:
         await rt.migrate(by="root")
         rt.registry.add_principal("drain-p", None)
@@ -1142,35 +1158,44 @@ async def test_cg6a_regression_c0_r03_cancellation_and_shutdown_job_drain(tmp_pa
         inst = rt.connectors.stage_instance("generic-mcp", "1.0.0", "drain-p", state="active")
         await rt.connectors.retire(inst["id"], by="root", run_reconcile=False)
 
-        in_io = asyncio.Event()
-        release_io = asyncio.Event()
-
         async def pause_before_io(task_id: str, epoch: int, token: str) -> None:
             in_io.set()
-            await release_io.wait()
+            await asyncio.wait_for(release_io.wait(), timeout=5.0)
 
         rt.reconciler.hooks = ReconcileHooks(before_io=pause_before_io)
         reconcile_task = asyncio.create_task(rt.reconcile_connectors())
-        await in_io.wait()
+        await asyncio.wait_for(in_io.wait(), timeout=5.0)
 
         # Cancel the caller (as Runtime.stop cancels watcher tasks) and initiate Runtime.stop()
         # while the shielded reconciliation job is mid-flight!
         reconcile_task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await reconcile_task
+            await asyncio.wait_for(reconcile_task, timeout=5.0)
         stop_task = asyncio.create_task(rt.stop())
-        await asyncio.sleep(0.05)
+        await _wait_for_stop_draining(rt, stop_task, timeout=5.0)
         assert not stop_task.done(), "Runtime.stop() must wait for in-flight reconciliation job to drain"
         assert rt.store is not None and rt.lock.held, "Store and InstanceLock must remain held until job drains"
 
         # Release I/O -> shielded job commits cleanly -> Runtime.stop() closes store and releases lock!
         release_io.set()
-        await stop_task
+        await asyncio.wait_for(stop_task, timeout=5.0)
         assert rt.store is None and not rt.lock.held
         assert not cred_path.exists()
     finally:
+        release_io.set()
+        if reconcile_task is not None and not reconcile_task.done():
+            reconcile_task.cancel()
+            try:
+                await asyncio.wait_for(reconcile_task, timeout=5.0)
+            except BaseException:
+                pass
+        if stop_task is not None and not stop_task.done():
+            try:
+                await asyncio.wait_for(stop_task, timeout=5.0)
+            except BaseException:
+                pass
         if rt.store is not None or rt.lock.held:
-            await rt.stop()
+            await asyncio.wait_for(rt.stop(), timeout=5.0)
 
     # Verify DB state converged cleanly to retired (no corrupted or half-committed task).
     verify_store = Store(setup.database)
@@ -1181,84 +1206,120 @@ async def test_cg6a_regression_c0_r03_cancellation_and_shutdown_job_drain(tmp_pa
 
 
 async def test_cg6a_regression_background_reconcile_does_not_trip_management_job_spy_and_drains(tmp_path, monkeypatch):
-    """Deterministic regression for the background-tick vs. HTTP 413 management admission spy collision:
+    """Deterministic regression for the background-tick vs. HTTP 413 management admission spy collision (C0-R03/C0-R07):
     1) Running background ``Runtime.reconcile_connectors()`` concurrently with an oversized HTTP 413
        ``POST /api/v1/clients`` does NOT increment a monkeypatched ``Runtime.job`` admission spy.
     2) A valid ``POST /api/v1/clients`` increments the spy once.
     3) Under the same spied ``Runtime.job``, an in-flight background ``reconcile_connectors()`` tick
        is still tracked in ``runtime._jobs`` and drained by ``Runtime.stop()`` before closing ``Store``
-       and releasing ``InstanceLock``."""
-    rt_dir = tmp_path / "bg_spy"
-    rt_dir.mkdir()
-    setup = Setup(rt_dir)
-    setup.write(setup.config())
-    rt = setup.runtime()
-    await rt.start()
-    try:
-        root_token = rt.admins.create("root", "admin")
-        await rt.migrate(by="root")
+       and releasing ``InstanceLock`` (with bounded synchronization waits and unconditional cleanup).
+    4) Failure-path proof: an assertion failure while I/O is paused cleans up cleanly without hanging."""
 
-        admitted: list[int] = []
-        real_job = rt.job
-
-        def spy_job(coro):
-            admitted.append(1)
-            return real_job(coro)
-
-        monkeypatch.setattr(rt, "job", spy_job)
-        app = Management(rt, OAuthSettings(free_port())).app()
-        headers = {"Authorization": f"Bearer {root_token}"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
-            # 1) Concurrent background reconciliation tick + oversized HTTP 413 request -> spy stays [].
-            bg_res, huge = await asyncio.gather(
-                rt.reconcile_connectors(),
-                api.post("/api/v1/clients", content=b'{"id": "' + b"a" * (70 << 10) + b'"}', headers=headers),
-            )
-            assert bg_res == []
-            assert huge.status_code == 413
-            assert admitted == [], "background reconcile_connectors() must not trip management Runtime.job spy"
-
-            # 2) Valid management write increments Runtime.job spy once.
-            ok = await api.post("/api/v1/clients", json={"id": "bg-spy-client", "auth_mode": "oauth"}, headers=headers)
-            assert ok.status_code == 200 and admitted == [1]
-
-        # 3) Under the exact same spy, a real retiring background tick is tracked in rt._jobs and drained on stop!
-        cred_id, cred_path = _seed_file_credential(rt.store, rt.registry, rt.credentials, "bg-spy-client", namespace="qgspy")
-        inst = rt.connectors.stage_instance("generic-mcp", "1.0.0", "bg-spy-client", state="active")
-        await rt.connectors.retire(inst["id"], by="root", run_reconcile=False)
-
+    async def _run_scenario(subdir: str, *, inject_failure: bool = False) -> tuple[Path, str]:
+        rt_dir = tmp_path / subdir
+        rt_dir.mkdir()
+        setup = Setup(rt_dir)
+        setup.write(setup.config())
+        rt = setup.runtime()
+        await rt.start()
         in_io = asyncio.Event()
         release_io = asyncio.Event()
+        bg_task: asyncio.Task | None = None
+        stop_task: asyncio.Task | None = None
+        inst_id = ""
+        try:
+            root_token = rt.admins.create("root", "admin")
+            await rt.migrate(by="root")
 
-        async def pause_before_io(task_id: str, epoch: int, token: str) -> None:
-            in_io.set()
-            await release_io.wait()
+            admitted: list[int] = []
+            real_job = rt.job
 
-        rt.reconciler.hooks = ReconcileHooks(before_io=pause_before_io)
-        bg_task = asyncio.create_task(rt.reconcile_connectors())
-        await in_io.wait()
-        assert len(rt._jobs) == 1, "background reconciliation must be tracked in runtime._jobs"
-        assert admitted == [1], "background reconciliation must still not increment management Runtime.job spy"
+            def spy_job(coro):
+                admitted.append(1)
+                return real_job(coro)
 
-        bg_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await bg_task
-        stop_task = asyncio.create_task(rt.stop())
-        await asyncio.sleep(0.05)
-        assert not stop_task.done() and rt.store is not None and rt.lock.held
+            monkeypatch.setattr(rt, "job", spy_job)
+            app = Management(rt, OAuthSettings(free_port())).app()
+            headers = {"Authorization": f"Bearer {root_token}"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
+                # 1) Concurrent background reconciliation tick + oversized HTTP 413 request -> spy stays [].
+                bg_res, huge = await asyncio.gather(
+                    rt.reconcile_connectors(),
+                    api.post("/api/v1/clients", content=b'{"id": "' + b"a" * (70 << 10) + b'"}', headers=headers),
+                )
+                assert bg_res == []
+                assert huge.status_code == 413
+                assert admitted == [], "background reconcile_connectors() must not trip management Runtime.job spy"
 
-        release_io.set()
-        await stop_task
-        assert rt.store is None and not rt.lock.held and not cred_path.exists()
-    finally:
-        if rt.store is not None or rt.lock.held:
-            await rt.stop()
+                # 2) Valid management write increments Runtime.job spy once.
+                ok = await api.post("/api/v1/clients", json={"id": "bg-spy-client", "auth_mode": "oauth"}, headers=headers)
+                assert ok.status_code == 200 and admitted == [1]
 
-    verify_store = Store(setup.database)
+            # 3) Under the exact same spy, a real retiring background tick is tracked in rt._jobs and drained on stop!
+            cred_id, cred_path = _seed_file_credential(rt.store, rt.registry, rt.credentials, "bg-spy-client", namespace="qgspy")
+            inst = rt.connectors.stage_instance("generic-mcp", "1.0.0", "bg-spy-client", state="active")
+            inst_id = inst["id"]
+            await rt.connectors.retire(inst_id, by="root", run_reconcile=False)
+
+            async def pause_before_io(task_id: str, epoch: int, token: str) -> None:
+                in_io.set()
+                await asyncio.wait_for(release_io.wait(), timeout=5.0)
+
+            rt.reconciler.hooks = ReconcileHooks(before_io=pause_before_io)
+            bg_task = asyncio.create_task(rt.reconcile_connectors())
+            await asyncio.wait_for(in_io.wait(), timeout=5.0)
+            assert len(rt._jobs) == 1, "background reconciliation must be tracked in runtime._jobs"
+            assert admitted == [1], "background reconciliation must still not increment management Runtime.job spy"
+
+            if inject_failure:
+                raise AssertionError("deliberate invariant violation while I/O is paused")
+
+            bg_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(bg_task, timeout=5.0)
+            stop_task = asyncio.create_task(rt.stop())
+
+            # Explicitly synchronize until Runtime.stop() has cancelled watchers and is parked draining _jobs.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5.0
+            while not (rt._stopping and not rt._tasks):
+                assert not stop_task.done(), "Runtime.stop() finished before draining in-flight jobs"
+                if loop.time() >= deadline:
+                    raise TimeoutError("timed out waiting for Runtime.stop() to reach job-drain barrier")
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not stop_task.done() and rt.store is not None and rt.lock.held
+
+            release_io.set()
+            await asyncio.wait_for(stop_task, timeout=5.0)
+            assert rt.store is None and not rt.lock.held and not cred_path.exists()
+            return setup.database, inst_id
+        finally:
+            release_io.set()
+            if bg_task is not None and not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await asyncio.wait_for(bg_task, timeout=5.0)
+                except BaseException:
+                    pass
+            if stop_task is not None and not stop_task.done():
+                try:
+                    await asyncio.wait_for(stop_task, timeout=5.0)
+                except BaseException:
+                    pass
+            if rt.store is not None or rt.lock.held:
+                await asyncio.wait_for(rt.stop(), timeout=5.0)
+
+    db_path, inst_id = await _run_scenario("bg_spy", inject_failure=False)
+    verify_store = Store(db_path)
     try:
-        assert verify_store.query_one("SELECT state FROM connector_instances WHERE id = ?", (inst["id"],))["state"] == "retired"
+        assert verify_store.query_one("SELECT state FROM connector_instances WHERE id = ?", (inst_id,))["state"] == "retired"
     finally:
         verify_store.close()
+
+    # C0-R07 failure-path proof: an assertion failure while I/O is paused fails cleanly without hanging!
+    with pytest.raises(AssertionError, match="deliberate invariant violation"):
+        await asyncio.wait_for(_run_scenario("bg_spy_fail_path", inject_failure=True), timeout=5.0)
 
 
 async def test_cg6a_regression_c0_r04_symlinked_and_permissive_secret_dir_refused(tmp_path):
