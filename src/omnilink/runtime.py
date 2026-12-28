@@ -315,10 +315,9 @@ class Runtime:
                 continue
         raise SyncSuperseded("the configuration file kept changing during the sync")
 
-    def job(self, coro) -> "asyncio.Future":
-        """Run a change (or a migration) as a tracked job: the caller's cancellation
-        never reaches it (it keeps its locks until its worker thread is done), and
-        ``stop`` waits for it before closing the store."""
+    def _track_job(self, coro) -> "asyncio.Future":
+        """Track and shield an async job in ``self._jobs`` so ``stop`` drains it before
+        closing the store or releasing ``InstanceLock``."""
         if self._stopping:
             coro.close()
             raise Stopping("the gateway is stopping")
@@ -326,6 +325,12 @@ class Runtime:
         self._jobs.add(task)
         task.add_done_callback(self._jobs.discard)
         return asyncio.shield(task)
+
+    def job(self, coro) -> "asyncio.Future":
+        """Run a change (or a migration) as a tracked job: the caller's cancellation
+        never reaches it (it keeps its locks until its worker thread is done), and
+        ``stop`` waits for it before closing the store."""
+        return self._track_job(coro)
 
     def _undiscovered(self) -> dict[str, str]:
         """Active, enabled MCP upstreams this process has not discovered at their
@@ -455,12 +460,12 @@ class Runtime:
 
     async def reconcile_connectors(self) -> list[dict]:
         """Run shared connector retirement reconciliation as a tracked, cancellation-safe
-        ``Runtime.job`` so ``stop()`` drains every in-flight SQLite/filesystem operation
-        before closing the store and releasing ``InstanceLock`` (C0-R03)."""
+        job so ``stop()`` drains every in-flight SQLite/filesystem operation before
+        closing the store and releasing ``InstanceLock`` (C0-R03)."""
         if self.reconciler is None or self._stopping:
             return []
         try:
-            return await self.job(self.reconciler.reconcile_all())
+            return await self._track_job(self.reconciler.reconcile_all())
         except Stopping:
             return []
         except asyncio.CancelledError:
