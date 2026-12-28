@@ -191,45 +191,95 @@ def _check_reason(reason: str) -> str:
     return reason
 
 
+async def _shielded_to_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run ``fn`` on a worker thread and never return/propagate ``CancelledError`` until
+    the worker thread has actually finished, so locks and SQLite stores are never released
+    while a thread still holds or mutates them (C0-R03)."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await task
+        except BaseException:
+            pass
+        raise
+
+
 def _owned_secret_roots(store_path: str | os.PathLike) -> tuple[Path, Path]:
     base = os.path.abspath(os.fspath(store_path))
     return Path(base + ".credentials"), Path(base + ".delegations")
 
 
-def _resolve_owned_secret_path(store_path: str | os.PathLike, target_ref: str) -> tuple[Path, str, str]:
+def _open_owned_secret_dir(root: Path) -> int:
+    """Open an owned secret directory without following symlinks and verify it is a
+    real ``0700`` directory owned by this user (C0-R04).
+
+    Raises ``FileNotFoundError`` if the directory does not exist, or ``ConnectorError``
+    if ``root`` is a symlink, not a directory, owned by another user, or accessible to
+    group/others."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(root, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ConnectorError(f"owned secret directory {root} is not a valid non-symlink directory") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ConnectorError(f"owned secret directory {root} is not a directory")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ConnectorError(f"owned secret directory {root} is not owned by this user")
+        if st.st_mode & 0o077:
+            raise ConnectorError(f"owned secret directory {root} must have mode 0700")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _resolve_owned_secret_path(store_path: str | os.PathLike, target_ref: str) -> tuple[Path, str, str, str]:
     """Verify ``target_ref`` points strictly to an immutable 32-hex UUID regular file
-    inside ``<database>.credentials/`` (``<uuid>``) or ``<database>.delegations/``
-    (``<uuid>.json``) — never a symlink, traversal, or another filename such as
-    ``vault-approvals.key``. Returns ``(resolved_path, kind, binding_id)``."""
+    inside a non-symlink, ``0700``, user-owned ``<database>.credentials/`` (``<uuid>``)
+    or ``<database>.delegations/`` (``<uuid>.json``) directory — never a symlinked
+    directory, symlinked file, traversal, or another filename such as ``vault-approvals.key``.
+
+    Returns ``(root_dir, filename, kind, binding_id)``."""
     if not isinstance(target_ref, str) or not target_ref or "\x00" in target_ref:
         raise ConnectorError("invalid secret file target reference")
     cred_dir, del_dir = _owned_secret_roots(store_path)
     candidate = Path(target_ref)
-    if not candidate.is_absolute():
-        raise ConnectorError("secret file target must be an absolute path")
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        raise ConnectorError("secret file target must be an absolute normalized path")
     name = candidate.name
-    parent_real = Path(os.path.realpath(candidate.parent))
-    cred_real = Path(os.path.realpath(cred_dir))
-    del_real = Path(os.path.realpath(del_dir))
-    if parent_real == cred_real:
+    parent_abs = os.path.abspath(os.fspath(candidate.parent))
+    if parent_abs == os.path.abspath(os.fspath(cred_dir)):
         if not _UUID_HEX.fullmatch(name):
             raise ConnectorError("credential secret file target must name an immutable UUID file")
-        kind, binding_id = "credential", name
-    elif parent_real == del_real:
+        root_dir, kind, binding_id = cred_dir, "credential", name
+    elif parent_abs == os.path.abspath(os.fspath(del_dir)):
         if not (name.endswith(".json") and _UUID_HEX.fullmatch(name[:-5])):
             raise ConnectorError("delegation token file target must name an immutable <uuid>.json file")
-        kind, binding_id = "delegation", name[:-5]
+        root_dir, kind, binding_id = del_dir, "delegation", name[:-5]
     else:
         raise ConnectorError("secret file target escapes owned credential/delegation directories")
-    target = parent_real / name
-    # Refuse symlinks (check lstat if present; ENOENT is idempotently handled by caller).
+
+    # Validate the directory itself via O_NOFOLLOW | O_DIRECTORY + fstat, and lstat the leaf via dir_fd.
     try:
-        st = os.lstat(target)
+        dir_fd = _open_owned_secret_dir(root_dir)
     except FileNotFoundError:
-        return target, kind, binding_id
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ConnectorError("secret file target must be a regular file, not a symlink")
-    return target, kind, binding_id
+        return root_dir, name, kind, binding_id
+    try:
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return root_dir, name, kind, binding_id
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ConnectorError("secret file target must be a regular file, not a symlink")
+    finally:
+        os.close(dir_fd)
+    return root_dir, name, kind, binding_id
 
 
 def _grant_summary(row: sqlite3.Row) -> dict[str, Any]:
@@ -359,7 +409,7 @@ class RetirementReconciler:
                    AND (
                        status = 'pending'
                        OR (status = 'failed'
-                           AND COALESCE(last_error_code, '') != 'token_file_missing'
+                           AND COALESCE(last_error_code, '') NOT IN ('token_file_missing', 'ol01_not_sent')
                            AND attempts < ?)
                        OR (status = 'in_progress' AND leased_until <= ?)
                    )
@@ -398,7 +448,7 @@ class RetirementReconciler:
                     return False, "binding_not_revoked"
             elif kind == "delete_secret_file":
                 try:
-                    _, file_kind, binding_id = _resolve_owned_secret_path(self.store.path, target_ref)
+                    _, _, file_kind, binding_id = _resolve_owned_secret_path(self.store.path, target_ref)
                 except ConnectorError:
                     return False, "unsafe_target_path"
                 table = "principal_credentials" if file_kind == "credential" else "delegations"
@@ -413,7 +463,7 @@ class RetirementReconciler:
 
     async def _exec_upstream_revoke(self, task: dict[str, Any]) -> tuple[str, str | None]:
         delegation_id = task["target_ref"]
-        del_row = await asyncio.to_thread(
+        del_row = await _shielded_to_thread(
             self.store.query_one, "SELECT * FROM delegations WHERE id = ?", (delegation_id,))
         if del_row is None:
             return "failed", "delegation_missing"
@@ -432,7 +482,7 @@ class RetirementReconciler:
                 if not os.path.lexists(token_path):
                     return "failed", "token_file_missing"
                 try:
-                    tokens = await asyncio.to_thread(self.delegations.files.read, token_path)
+                    tokens = await _shielded_to_thread(self.delegations.files.read, token_path)
                 except FileNotFoundError:
                     return "failed", "token_file_missing"
                 except DelegationError as exc:
@@ -448,33 +498,52 @@ class RetirementReconciler:
                     return "failed", "token_file_missing"
 
                 try:
-                    upstream = await asyncio.to_thread(self.registry.get_upstream, upstream_id)
+                    upstream = await _shielded_to_thread(self.registry.get_upstream, upstream_id)
                 except RegistryError:
                     upstream = None
 
                 # OL-01: Delegations.revoke_grant verifies exact upstream.id, upstream.revision,
                 # and is_contextbridge(upstream.destination) before sending RFC 7009.
+                # An OL-01 not_sent outcome MUST stay in non-retriable failed attention state (C0-R02),
+                # keeping delete_secret_file blocked until an operator records audited acknowledgment.
                 outcome = await self.delegations.revoke_grant(
                     principal_id, upstream_id, upstream_revision, oauth_client_id,
                     refresh_token, upstream, delegation_id=delegation_id)
                 if outcome == "confirmed":
                     return "done", None
                 if outcome == "not_sent":
-                    return "done", "ol01_not_sent"
+                    return "failed", "ol01_not_sent"
                 return "failed", "upstream_revoke_unconfirmed"
 
     def _exec_delete_secret_file(self, task: dict[str, Any]) -> tuple[str, str | None]:
+        """Unlink the revoked binding's immutable UUID file via directory-relative ``dir_fd``
+        operations after validating directory ownership, mode, and non-symlink invariants (C0-R04)."""
         try:
-            target, _, _ = _resolve_owned_secret_path(self.store.path, task["target_ref"])
+            root_dir, name, _, _ = _resolve_owned_secret_path(self.store.path, task["target_ref"])
         except ConnectorError:
             return "failed", "unsafe_target_path"
         try:
-            os.unlink(target)
+            dir_fd = _open_owned_secret_dir(root_dir)
         except FileNotFoundError:
             return "done", None
-        except OSError:
-            return "failed", "file_delete_failed"
-        return "done", None
+        except ConnectorError:
+            return "failed", "unsafe_target_path"
+        try:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return "done", None
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return "failed", "unsafe_target_path"
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return "done", None
+            except OSError:
+                return "failed", "file_delete_failed"
+            return "done", None
+        finally:
+            os.close(dir_fd)
 
     # -- stage 4: fenced SQLite completion/failure commit ---------------------------------------------------
 
@@ -524,10 +593,12 @@ class RetirementReconciler:
     # -- unified full-span locked execution -----------------------------------------------------------------
 
     async def execute_task(self, task_id: str, *, hooks: ReconcileHooks | None = None) -> dict[str, Any]:
-        """Run one retirement task holding ``_task_locks[task_id]`` across all four stages."""
+        """Run one retirement task holding ``_task_locks[task_id]`` across all four stages.
+        Worker-thread calls are shielded so cancellation never releases the lock while a
+        thread is still executing SQLite or filesystem I/O (C0-R03)."""
         active_hooks = hooks if hooks is not None else self.hooks
         async with self.task_lock(task_id):
-            claimed = await asyncio.to_thread(self._claim_task, task_id)
+            claimed = await _shielded_to_thread(self._claim_task, task_id)
             if claimed is None:
                 return {"task_id": task_id, "outcome": "not_claimable", "committed": False}
             task, lease_token, lease_epoch, _ = claimed
@@ -535,7 +606,7 @@ class RetirementReconciler:
             if active_hooks and active_hooks.after_claim is not None:
                 await active_hooks.after_claim(task_id, lease_epoch, lease_token)
 
-            valid, fail_reason = await asyncio.to_thread(
+            valid, fail_reason = await _shielded_to_thread(
                 self._validate_before_io, task_id, lease_token, lease_epoch)
             if not valid:
                 return {"task_id": task_id, "outcome": f"aborted_pre_io:{fail_reason}",
@@ -547,14 +618,14 @@ class RetirementReconciler:
             if task["task_kind"] == "upstream_rfc7009_revoke":
                 next_status, error_code = await self._exec_upstream_revoke(task)
             elif task["task_kind"] == "delete_secret_file":
-                next_status, error_code = await asyncio.to_thread(self._exec_delete_secret_file, task)
+                next_status, error_code = await _shielded_to_thread(self._exec_delete_secret_file, task)
             else:
                 next_status, error_code = "failed", "unknown_task_kind"
 
             if active_hooks and active_hooks.before_commit is not None:
                 await active_hooks.before_commit(task_id, lease_epoch, lease_token, next_status)
 
-            committed = await asyncio.to_thread(
+            committed = await _shielded_to_thread(
                 self._commit_task_result, task_id, lease_token, lease_epoch, next_status, error_code)
             return {
                 "task_id": task_id,
@@ -579,7 +650,7 @@ class RetirementReconciler:
                AND (
                    status = 'pending'
                    OR (status = 'failed'
-                       AND COALESCE(last_error_code, '') != 'token_file_missing'
+                       AND COALESCE(last_error_code, '') NOT IN ('token_file_missing', 'ol01_not_sent')
                        AND attempts < ?)
                    OR (status = 'in_progress' AND leased_until <= ?)
                )
@@ -774,13 +845,15 @@ class Connectors:
 
     def __init__(self, store: Store, registry: Registry, reconciler: RetirementReconciler, *,
                  on_evict_pending: Callable[[str], None] | None = None,
-                 request_sweep: Callable[[], None] | None = None):
+                 request_sweep: Callable[[], None] | None = None,
+                 run_job: Callable[[Awaitable[Any]], Awaitable[Any]] | None = None):
         self.store = store
         self.registry = registry
         self.audit = registry.audit
         self.reconciler = reconciler
         self._on_evict_pending = on_evict_pending
         self._request_sweep = request_sweep
+        self._run_job = run_job
 
     # -- queries --------------------------------------------------------------------------------------------
 
@@ -1525,17 +1598,22 @@ class Connectors:
                      hooks: ReconcileHooks | None = None) -> dict[str, Any]:
         """Execute Phase 1 atomic cutover, evict pending OAuth consents, trigger A2A task
         revocation sweep, and run Phase 2 reconciliation through the shared reconciler."""
-        phase1 = await asyncio.to_thread(
-            self.retire_phase1, instance_id, reason=reason, by=by,
-            retire_provider_account=retire_provider_account, authorize=authorize,
-        )
-        if not phase1["scoped_teardown_only"]:
-            if self._on_evict_pending is not None:
-                self._on_evict_pending(phase1["principal_id"])
-            if self._request_sweep is not None:
-                self._request_sweep()
-        if run_reconcile:
-            reconcile = await self.reconciler.reconcile_instance(instance_id, hooks=hooks)
-        else:
-            reconcile = None
-        return {**phase1, "reconcile": reconcile, "state": reconcile["state"] if reconcile else phase1["state"]}
+        async def _body() -> dict[str, Any]:
+            phase1 = await _shielded_to_thread(
+                self.retire_phase1, instance_id, reason=reason, by=by,
+                retire_provider_account=retire_provider_account, authorize=authorize,
+            )
+            if not phase1["scoped_teardown_only"]:
+                if self._on_evict_pending is not None:
+                    self._on_evict_pending(phase1["principal_id"])
+                if self._request_sweep is not None:
+                    self._request_sweep()
+            if run_reconcile:
+                reconcile = await self.reconciler.reconcile_instance(instance_id, hooks=hooks)
+            else:
+                reconcile = None
+            return {**phase1, "reconcile": reconcile, "state": reconcile["state"] if reconcile else phase1["state"]}
+
+        if self._run_job is not None:
+            return await self._run_job(_body())
+        return await _body()

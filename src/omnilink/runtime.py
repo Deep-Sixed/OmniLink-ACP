@@ -218,6 +218,7 @@ class Runtime:
                 self.store, self.registry, self.reconciler,
                 on_evict_pending=self._evict_pending,
                 request_sweep=self.request_sweep,
+                run_job=self.job,
             )
             if self.mode == "registry":
                 # The registry is the only source of truth: the file is never read. A
@@ -449,10 +450,24 @@ class Runtime:
         for problem in self.unexposed:
             _log.error("Not exposed: %s", problem)
         await self.sweep()
-        if self.reconciler is not None:
-            with contextlib.suppress(Exception):
-                await self.reconciler.reconcile_all()
+        await self.reconcile_connectors()
         return report
+
+    async def reconcile_connectors(self) -> list[dict]:
+        """Run shared connector retirement reconciliation as a tracked, cancellation-safe
+        ``Runtime.job`` so ``stop()`` drains every in-flight SQLite/filesystem operation
+        before closing the store and releasing ``InstanceLock`` (C0-R03)."""
+        if self.reconciler is None or self._stopping:
+            return []
+        try:
+            return await self.job(self.reconciler.reconcile_all())
+        except Stopping:
+            return []
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log.error("Connector retirement reconciliation failed (%s); it will be retried", type(exc).__name__)
+            return []
 
     def request_sweep(self) -> None:
         """Schedule a sweep now (after a committed change); tracked until ``stop``."""
@@ -514,6 +529,5 @@ class Runtime:
                 if revision != self._revision or periodic:
                     last_sweep = loop.time()
                     await self.sweep()
-                    if periodic and self.reconciler is not None:
-                        with contextlib.suppress(Exception):
-                            await self.reconciler.reconcile_all()
+                    if periodic:
+                        await self.reconcile_connectors()

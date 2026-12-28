@@ -124,6 +124,10 @@ jobs:
           assert 'LICENSE' in members, 'the sdist lacks LICENSE'
           print(f'wheel: {len(names)} files; sdist: {len(members)} entries; no legacy/')
           PY
+      - name: Public/private isolation gate (CG-1b)
+        run: |
+          python connectors/scripts/check_public_isolation.py --self-test
+          python connectors/scripts/check_public_isolation.py --dist dist
       - run: omnilink --help
       - name: Vault backends (OpenBao 2.7.3, HashiCorp Vault 2.2.2)
         env:

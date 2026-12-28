@@ -461,6 +461,64 @@ async def test_cd5_multi_account_consent_grouping_ambiguity_and_retirement(tmp_p
             assert tokens["access_token"]
 
 
+async def test_cd5_regression_c0_r05_hintless_eviction_and_async_picker_race(tmp_path, monkeypatch):
+    """C0-R05 regression:
+    1) A step-2 consent picker opened WITHOUT any redirect-host hint is invalidated when a
+       dedicated connector is retired.
+    2) If retirement commits while _choice_context() is running asynchronously inside _choose(),
+       the picker does not crash and cleanly forces re-sign-in (HTTP 401)."""
+    import threading
+    import omnilink.oauth as oauth_mod
+
+    setup = Setup(tmp_path)
+    setup.write(setup.config())
+    async with setup.runtime() as rt:
+        root_token = rt.admins.create("root", "admin")
+        seeds = {"root": Logins(rt.store, rt.registry.audit).set("root", PASS)}
+        await rt.migrate(by="root")
+        rt.registry.add_principal("nohint-a", None)
+        rt.registry.add_principal("nohint-b", None)
+        inst_a = rt.connectors.stage_instance("chatgpt", "1.0.0", "nohint-a", state="active")
+        inst_b = rt.connectors.stage_instance("chatgpt", "1.0.0", "nohint-b", state="active")
+
+        # Zero principal_hints configured!
+        oauth_settings = OAuthSettings(free_port(), redirect_hosts=("client.example",), principal_hints=())
+        async with listening(rt, oauth_settings) as http:
+            w = World(setup, rt, oauth_settings, http, seeds, root_token)
+
+            # Part 1: Step-2 picker opened with NO host hint -> retiring nohint-a evicts it!
+            _, _, req1, page1 = await start(w)
+            step2 = await sign_in(w, req1, page1)
+            assert step2.status_code == 200 and "nohint-a" in options(step2)
+            await rt.connectors.retire(inst_a["id"], by="root")
+            stale = await choose(w, req1, step2, "nohint-a")
+            assert stale.status_code == 401 and "Sign in again" in stale.text
+
+            # Part 2: Retirement commits WHILE _choice_context() is executing asynchronously!
+            entered = threading.Event()
+            release = threading.Event()
+            orig_ctx = oauth_mod.OmniLinkOAuth._choice_context
+
+            def slow_ctx(self):
+                res = orig_ctx(self)
+                entered.set()
+                release.wait(timeout=5.0)
+                return res
+
+            monkeypatch.setattr(oauth_mod.OmniLinkOAuth, "_choice_context", slow_ctx)
+            _, _, req2, page2 = await start(w)
+            sign_in_task = asyncio.create_task(sign_in(w, req2, page2))
+            await asyncio.to_thread(entered.wait, 5.0)
+
+            # Commit retirement while _choose is suspended inside await asyncio.to_thread(_choice_context)!
+            await rt.connectors.retire(inst_b["id"], by="root")
+            release.set()
+            raced_resp = await sign_in_task
+            assert raced_resp.status_code == 401
+            assert "Sign in again" in raced_resp.text
+            assert "nohint-b" not in raced_resp.text
+
+
 # ==========================================================================================================
 # GATE CG-4: Multi-Account & Principal Isolation + Schema 16 Triggers
 # ==========================================================================================================
@@ -1039,6 +1097,158 @@ async def test_cg6a_lease_fencing_full_span_lock_replacement_immunity_and_offlin
     assert await reconcile_offline(setup.database) == []
 
 
+async def test_cg6a_regression_c0_r03_cancellation_and_shutdown_job_drain(tmp_path):
+    """C0-R03 regression:
+    1) Runtime.reload() / Runtime.reconcile_connectors() runs reconciliation inside a tracked
+       Runtime.job(); cancelling the watcher / calling Runtime.stop() drains the in-flight
+       worker thread BEFORE closing Store or releasing InstanceLock.
+    2) Cancelling execute_task() while a worker thread is executing never releases _task_locks
+       until the worker thread actually exits."""
+    import threading
+    from omnilink.connectors import _shielded_to_thread
+
+    # Part 1: Direct _shielded_to_thread cancellation waits for worker thread completion.
+    thread_started = threading.Event()
+    allow_finish = threading.Event()
+    thread_finished = threading.Event()
+
+    def slow_io():
+        thread_started.set()
+        allow_finish.wait(timeout=5.0)
+        thread_finished.set()
+        return "done"
+
+    t = asyncio.create_task(_shielded_to_thread(slow_io))
+    await asyncio.to_thread(thread_started.wait, 5.0)
+    t.cancel()
+    await asyncio.sleep(0.05)
+    assert not t.done(), "shielded worker thread must not finish cancellation before thread exits"
+    allow_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    assert thread_finished.is_set()
+
+    # Part 2: Synchronized Runtime.stop() while reconcile_connectors() is mid-flight drains before close/unlock!
+    rt_dir = tmp_path / "shutdown_drain"
+    rt_dir.mkdir()
+    setup = Setup(rt_dir)
+    setup.write(setup.config())
+    rt = setup.runtime()
+    await rt.start()
+    try:
+        await rt.migrate(by="root")
+        rt.registry.add_principal("drain-p", None)
+        cred_id, cred_path = _seed_file_credential(rt.store, rt.registry, rt.credentials, "drain-p", namespace="qgdrain")
+        inst = rt.connectors.stage_instance("generic-mcp", "1.0.0", "drain-p", state="active")
+        await rt.connectors.retire(inst["id"], by="root", run_reconcile=False)
+
+        in_io = asyncio.Event()
+        release_io = asyncio.Event()
+
+        async def pause_before_io(task_id: str, epoch: int, token: str) -> None:
+            in_io.set()
+            await release_io.wait()
+
+        rt.reconciler.hooks = ReconcileHooks(before_io=pause_before_io)
+        reconcile_task = asyncio.create_task(rt.reconcile_connectors())
+        await in_io.wait()
+
+        # Cancel the caller (as Runtime.stop cancels watcher tasks) and initiate Runtime.stop()
+        # while the shielded reconciliation job is mid-flight!
+        reconcile_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reconcile_task
+        stop_task = asyncio.create_task(rt.stop())
+        await asyncio.sleep(0.05)
+        assert not stop_task.done(), "Runtime.stop() must wait for in-flight reconciliation job to drain"
+        assert rt.store is not None and rt.lock.held, "Store and InstanceLock must remain held until job drains"
+
+        # Release I/O -> shielded job commits cleanly -> Runtime.stop() closes store and releases lock!
+        release_io.set()
+        await stop_task
+        assert rt.store is None and not rt.lock.held
+        assert not cred_path.exists()
+    finally:
+        if rt.store is not None or rt.lock.held:
+            await rt.stop()
+
+    # Verify DB state converged cleanly to retired (no corrupted or half-committed task).
+    verify_store = Store(setup.database)
+    try:
+        assert verify_store.query_one("SELECT state FROM connector_instances WHERE id = ?", (inst["id"],))["state"] == "retired"
+    finally:
+        verify_store.close()
+
+
+async def test_cg6a_regression_c0_r04_symlinked_and_permissive_secret_dir_refused(tmp_path):
+    """C0-R04 regression:
+    1) A symlinked <db>.credentials directory pointing to an external directory is refused,
+       leaving the target file in the redirected directory untouched.
+    2) A group/world-accessible (0755) <db>.credentials directory is refused.
+    3) A symlinked leaf file inside a valid 0700 <db>.credentials directory is refused."""
+    import os
+
+    store = Store(tmp_path / "contain.db")
+    try:
+        _set_registry_mode(store)
+        registry = Registry(store)
+        delegations = cb.Delegations(store, registry.audit)
+        credentials = PrincipalCredentials(store, registry.audit)
+        reconciler = RetirementReconciler(store, registry, delegations, credentials)
+        connectors = Connectors(store, registry, reconciler)
+
+        # Case 1: Symlinked <db>.credentials directory -> MUST BE REFUSED!
+        victim_dir = tmp_path / "victim_dir"
+        victim_dir.mkdir(mode=0o700)
+        cred_dir = credentials.files.directory
+        if cred_dir.exists():
+            cred_dir.rmdir()
+        os.symlink(victim_dir, cred_dir)
+
+        registry.add_principal("sym-p", None)
+        dest = {"transport": "http", "url": "http://127.0.0.1:18888/mcp", "credential_mode": "principal"}
+        up_id = registry.register_upstream("qgsym", "mcp", dest)
+        up = registry.get_upstream(up_id)
+        cred_id = uuid.uuid4().hex
+        victim_file = victim_dir / cred_id
+        victim_file.write_text("victim-secret", encoding="utf-8")
+        stamp = now()
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO principal_credentials (id, principal_id, upstream_id, upstream_revision, header, scheme, "
+                "secret_file, secret_ref, state, created_at, updated_at) "
+                "VALUES (?, 'sym-p', ?, ?, 'Authorization', 'Bearer', ?, NULL, 'active', ?, ?)",
+                (cred_id, up.id, up.revision, str(cred_dir / cred_id), stamp, stamp),
+            )
+        inst = connectors.stage_instance("generic-mcp", "1.0.0", "sym-p", state="active")
+        res = await connectors.retire(inst["id"], by="root")
+        assert res["state"] == "retiring"
+        assert victim_file.exists(), "symlinked .credentials directory must never allow unlinking victim file"
+        (task,) = connectors.tasks_for_instance(inst["id"])
+        assert task["status"] == "in_progress"  # aborted pre-I/O with unsafe_target_path
+        # Direct _exec_delete_secret_file also refuses symlinked directory!
+        assert reconciler._exec_delete_secret_file(task) == ("failed", "unsafe_target_path")
+        assert victim_file.exists()
+
+        # Replace symlink with a real directory but permissive 0755 mode -> MUST BE REFUSED!
+        cred_dir.unlink()
+        cred_dir.mkdir(mode=0o755)
+        cred_dir.chmod(0o755)
+        real_file = cred_dir / cred_id
+        real_file.write_text("secret", encoding="utf-8")
+        assert reconciler._exec_delete_secret_file(task) == ("failed", "unsafe_target_path")
+        assert real_file.exists()
+
+        # Tighten directory to 0700, replace leaf file with a symlink -> MUST BE REFUSED!
+        cred_dir.chmod(0o700)
+        real_file.unlink()
+        os.symlink(victim_file, real_file)
+        assert reconciler._exec_delete_secret_file(task) == ("failed", "unsafe_target_path")
+        assert victim_file.exists() and os.path.islink(real_file)
+    finally:
+        store.close()
+
+
 # ==========================================================================================================
 # GATE CG-6b: Post-Upstream-Revoke Crash Consistency & Missing Token Attention State
 # ==========================================================================================================
@@ -1150,6 +1360,56 @@ async def test_cg6b_post_upstream_revoke_crash_recovery_and_missing_token_ack(tm
         assert len(ack_audit) == 1
     finally:
         store3.close()
+
+
+async def test_cg6b_regression_c0_r02_ol01_not_sent_preserves_attention_state(tmp_path):
+    """C0-R02 regression: When an upstream's revision has changed (OL-01 mismatch -> not_sent),
+    upstream_rfc7009_revoke MUST remain in non-retriable failed attention state (ol01_not_sent),
+    MUST NOT unblock delete_secret_file or delete the 0600 delegation token file, and MUST only
+    converge to retired after an authorized operator records an audited acknowledge_task."""
+    store = Store(tmp_path / "ol01.db")
+    try:
+        _set_registry_mode(store)
+        registry = Registry(store)
+        delegations = cb.Delegations(store, registry.audit)
+        credentials = PrincipalCredentials(store, registry.audit)
+        reconciler = RetirementReconciler(store, registry, delegations, credentials)
+        connectors = Connectors(store, registry, reconciler)
+
+        registry.add_principal("ol01-p", None)
+        del_id, up_id, del_path = _seed_contextbridge_delegation(store, registry, delegations, "ol01-p", namespace="cbol")
+        inst = connectors.stage_instance("chatgpt", "1.0.0", "ol01-p", state="active")
+
+        # Change the upstream's revision so OL-01 refuses sending the old refresh token to the new destination!
+        with store.transaction() as conn:
+            conn.execute("UPDATE upstreams SET revision = revision + 1 WHERE id = ?", (up_id,))
+
+        res = await connectors.retire(inst["id"], by="root")
+        assert res["state"] == "retiring", "OL-01 not_sent must NOT mark retirement complete"
+        assert del_path.exists(), "0600 delegation file must stay on disk until confirmed or acknowledged"
+
+        tasks = connectors.tasks_for_instance(inst["id"])
+        rev_t = next(t for t in tasks if t["task_kind"] == "upstream_rfc7009_revoke")
+        del_t = next(t for t in tasks if t["task_kind"] == "delete_secret_file")
+        assert rev_t["status"] == "failed" and rev_t["last_error_code"] == "ol01_not_sent"
+        assert del_t["status"] == "pending"
+
+        # Repeated reconciliation MUST NOT retry-loop on ol01_not_sent and MUST NOT claim delete_secret_file.
+        again = await reconciler.reconcile_all()
+        assert again[0]["tasks_run"] == []
+        assert del_path.exists()
+        assert (await reconciler.execute_task(del_t["task_id"]))["outcome"] == "not_claimable"
+
+        # Operator verifies revocation in upstream dashboard and records audited acknowledgment -> unblocks & retires!
+        ack = await reconciler.acknowledge_task(rev_t["task_id"], reason="verified_upstream_revoked", by="root")
+        assert ack["state"] == "retired"
+        assert not del_path.exists()
+        assert store.query_one("SELECT status FROM connector_retirement_tasks WHERE task_id = ?",
+                               (rev_t["task_id"],))["status"] == "acknowledged"
+        assert store.query_one("SELECT status FROM connector_retirement_tasks WHERE task_id = ?",
+                               (del_t["task_id"],))["status"] == "done"
+    finally:
+        store.close()
 
 
 # ==========================================================================================================
@@ -1339,12 +1599,23 @@ async def test_cg6c_admission_vs_retirement_races_all_protocols_and_vault(tmp_pa
         for cap_id in caps_by_proto.values():
             assert cap_id in denied_caps
 
-        # 7. Vault barrier: _admitted() denies with zero Vault backend call, AND vault_held cannot be released!
-        vault_backend_called = False
+        # 7. Vault barrier: real Secrets.read() with instrumented VaultClient.call denies with ZERO backend calls!
+        vault_backend_calls = 0
+
+        class _InstrumentedVaultClient:
+            async def call(self, method: str, path: str, body=None):
+                nonlocal vault_backend_calls
+                vault_backend_calls += 1
+                return {"data": {"data": {"tok": "should-never-be-read"}, "metadata": {"version": 1}}}
+
+            async def aclose(self):
+                pass
+
         monkeypatch.setattr(vault, "current", lambda: object())
+        monkeypatch.setattr(secrets_svc, "_client", lambda identity: _InstrumentedVaultClient())
         with pytest.raises(SecretsError, match="suspended"):
-            secrets_svc._admitted("race-client")
-        assert not vault_backend_called
+            await secrets_svc.read("race-client", ["secret/demo/app#tok"], values=True)
+        assert vault_backend_calls == 0
         assert store.query_one("SELECT state FROM vault_held WHERE id = ?", (held["pending_id"],))["state"] == "denied"
         assert store.query_one("SELECT state FROM vault_held WHERE id = ?", (held["approved_id"],))["state"] == "expired"
         assert secrets_svc.approvals.release([held["approved_id"]]) is False
@@ -1371,5 +1642,272 @@ async def test_cg6c_admission_vs_retirement_races_all_protocols_and_vault(tmp_pa
             await refresh_task
         assert "new-rotated-refresh" in mid_refresh_revoked
         assert "new-rotated-refresh" not in del_path.read_text(encoding="utf-8")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("config_mode", ["registry", "file"])
+async def test_cg6c_regression_c0_r06_real_frontends_and_instrumented_vault_barriers(tmp_path, config_mode, monkeypatch):
+    """C0-R06 regression: Real protocol frontend admission-vs-retirement synchronized barriers across
+    MCP (front.CoreTool), REST (rest_front.routes), A2A (a2a_front.LedgerHandler), gRPC (grpc_front.GRPCFront),
+    and Vault (secrets_api.Secrets.read with instrumented VaultClient.call) in both registry and file modes."""
+    import grpc
+    from a2a.server.context import ServerCallContext
+    from a2a.types import a2a_pb2
+    from a2a.utils.errors import InvalidParamsError
+    from fastmcp.exceptions import ToolError
+    from fastmcp.server.auth import AccessToken
+    from google.protobuf.empty_pb2 import Empty
+    from starlette.applications import Starlette
+
+    import omnilink.front as front_mod
+    from omnilink import a2a_front, grpc_front, rest_front
+    from omnilink.config_sync import SyncState
+    from omnilink.front import CoreTool
+    from omnilink.grpc_backend import Method
+
+    store = Store(tmp_path / f"real_front_{config_mode}.db")
+    try:
+        if config_mode == "registry":
+            _set_registry_mode(store)
+        registry = Registry(store)
+        delegations = cb.Delegations(store, registry.audit)
+        credentials = PrincipalCredentials(store, registry.audit)
+        reconciler = RetirementReconciler(store, registry, delegations, credentials)
+
+        static_tok = new_token()
+        static_sha = hash_token(static_tok)
+        registry.add_principal("front-client", static_sha)
+
+        adapters = {
+            "mcp": _BarrierFakeAdapter("mcp"),
+            "a2a": _BarrierFakeAdapter("a2a"),
+            "rest": _BarrierFakeAdapter("rest"),
+            "grpc": _BarrierFakeAdapter("grpc"),
+        }
+        schema_obj = {"type": "object", "properties": {}, "additionalProperties": True}
+
+        # 1) MCP capability
+        up_mcp = registry.get_upstream(registry.register_upstream("ns-mcp", "mcp", {"transport": "http", "url": "http://127.0.0.1:9901/mcp"}))
+        registry.refresh_catalogue(up_mcp.id, [CapabilityDescriptor(name="ping", description="ping", input_schema=schema_obj)], upstream_revision=up_mcp.revision)
+        registry.grant("principal", "front-client", "allow", "upstream", "ns-mcp", expect=registry.binding_for("upstream", "ns-mcp"))
+        registry.grant("principal", "front-client", "allow", "capability", "mcp:ns-mcp/ping", expect=registry.binding_for("capability", "mcp:ns-mcp/ping"))
+
+        # 2) REST capability (real rest_front route matching via annotations['rest'])
+        up_rest = registry.get_upstream(registry.register_upstream("ns-rest", "rest", {"transport": "http", "url": "http://127.0.0.1:9902"}))
+        rest_desc = CapabilityDescriptor(
+            name="GET /ping", description="ping", input_schema=schema_obj,
+            annotations={"rest": {"method": "GET", "path": "/ping", "display": "ping"}},
+        )
+        registry.refresh_catalogue(up_rest.id, [rest_desc], upstream_revision=up_rest.revision)
+        rest_cap_id = "rest:ns-rest/GET /ping"
+        registry.grant("principal", "front-client", "allow", "upstream", "ns-rest", expect=registry.binding_for("upstream", "ns-rest"))
+        registry.grant("principal", "front-client", "allow", "capability", rest_cap_id, expect=registry.binding_for("capability", rest_cap_id))
+
+        # 3) A2A agent capability (agent-level grant used by a2a_front.LedgerHandler)
+        up_a2a = registry.get_upstream(registry.register_upstream("ns-a2a", "a2a", {"transport": "http", "url": "http://127.0.0.1:9903"}))
+        registry.refresh_catalogue(up_a2a.id, [CapabilityDescriptor(name="chat", description="chat", input_schema=schema_obj)], upstream_revision=up_a2a.revision)
+        registry.grant("principal", "front-client", "allow", "upstream", "ns-a2a", expect=registry.binding_for("upstream", "ns-a2a"))
+        registry.grant("principal", "front-client", "allow", "agent", "ns-a2a", expect=registry.binding_for("agent", "ns-a2a"))
+
+        # 4) gRPC capability (real grpc_front.GRPCFront resolution + protobuf Empty descriptor)
+        up_grpc = registry.get_upstream(registry.register_upstream("ns-grpc", "grpc", {"transport": "grpc", "url": "http://127.0.0.1:9904"}))
+        grpc_desc = CapabilityDescriptor(
+            name="demo.PingService/Ping", description="ping", input_schema=schema_obj,
+            annotations={"grpc": {"display": "ping"}},
+        )
+        registry.refresh_catalogue(up_grpc.id, [grpc_desc], upstream_revision=up_grpc.revision)
+        grpc_cap_id = "grpc:ns-grpc/demo.PingService/Ping"
+        registry.grant("principal", "front-client", "allow", "upstream", "ns-grpc", expect=registry.binding_for("upstream", "ns-grpc"))
+        registry.grant("principal", "front-client", "allow", "capability", grpc_cap_id, expect=registry.binding_for("capability", grpc_cap_id))
+
+        evaluator = Evaluator(registry)
+        dispatcher = Dispatcher(evaluator, adapters)
+        ledger = TaskLedger(dispatcher)
+        connectors = Connectors(store, registry, reconciler)
+        state = SyncState()
+        state.ready = True
+
+        class _FakeGRPCAdapter:
+            async def method_for(self, target, revision: str) -> Method:
+                return Method(
+                    name="demo.PingService/Ping",
+                    path="/demo.PingService/Ping",
+                    input=Empty,
+                    output=Empty,
+                    server_streaming=False,
+                    revision=revision,
+                    client_streaming=False,
+                )
+
+        @dataclass
+        class _FrontRT:
+            store: Store
+            registry: Registry
+            evaluator: Evaluator
+            dispatcher: Dispatcher
+            ledger: TaskLedger
+            state: SyncState
+            grpc: Any
+
+        rt = _FrontRT(store, registry, evaluator, dispatcher, ledger, state, _FakeGRPCAdapter())
+
+        # Seed Vault state & instrument Secrets.read() with a barrier right between _prepare and final _admitted.
+        _seed_vault_state(store, "front-client", tmp_path, with_held=False)
+        secrets_svc = Secrets(rt)
+        vault_backend_calls = 0
+
+        class _SpyVaultClient:
+            async def call(self, method: str, path: str, body=None):
+                nonlocal vault_backend_calls
+                vault_backend_calls += 1
+                return {"data": {"data": {"tok": "leaked"}, "metadata": {"version": 1}}}
+
+            async def aclose(self):
+                pass
+
+        monkeypatch.setattr(vault, "current", lambda: object())
+        monkeypatch.setattr(secrets_svc, "_client", lambda identity: _SpyVaultClient())
+
+        inst = connectors.stage_instance("generic-mcp", "1.0.0", "front-client",
+                                         ownership="dedicated", auth_mode="static_bearer", state="active")
+
+        # Synchronized barrier inside Dispatcher.confirm() (all 4 frontends) + Secrets._prepare() (Vault).
+        arrived_confirm: set[str] = set()
+        all_arrived = asyncio.Event()
+        release_barrier = asyncio.Event()
+        orig_confirm = dispatcher.confirm
+
+        async def barrier_confirm(prepared, check=None, operation="dispatch"):
+            arrived_confirm.add(prepared.request.target.protocol)
+            if len(arrived_confirm) == 4 and vault_arrived.is_set():
+                all_arrived.set()
+            await release_barrier.wait()
+            return await orig_confirm(prepared, check=check, operation=operation)
+
+        monkeypatch.setattr(dispatcher, "confirm", barrier_confirm)
+
+        vault_arrived = asyncio.Event()
+        orig_prepare = secrets_svc._prepare
+
+        async def barrier_vault_prepare(principal, names, operation, *, cas=None, mac=None):
+            res = await orig_prepare(principal, names, operation, cas=cas, mac=mac)
+            vault_arrived.set()
+            if len(arrived_confirm) == 4:
+                all_arrived.set()
+            await release_barrier.wait()
+            return res
+
+        monkeypatch.setattr(secrets_svc, "_prepare", barrier_vault_prepare)
+
+        claims = {"principal_id": "front-client", "credential": "static", "token_sha256": static_sha}
+        monkeypatch.setattr(front_mod, "get_access_token",
+                            lambda: AccessToken(token=static_tok, client_id="front-client", scopes=["mcp"], claims=claims))
+
+        # Launch all 5 real frontend requests concurrently BEFORE retirement!
+        # 1) MCP CoreTool.run
+        mcp_tool = CoreTool(name="ping", description="ping", parameters=schema_obj)
+        mcp_tool._runtime = rt
+        mcp_tool._capability = "mcp:ns-mcp/ping"
+        t_mcp = asyncio.create_task(mcp_tool.run({}))
+
+        # 2) REST real Starlette ASGI route
+        async def rest_auth(tok: str):
+            if tok == static_tok:
+                return rest_front.Caller("front-client", claims)
+            return None
+
+        rest_app = Starlette(routes=rest_front.routes(rt, rest_auth))
+
+        async def call_rest():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=rest_app), base_url="http://127.0.0.1") as c:
+                return await c.get("/rest/ns-rest/ping", headers={"Authorization": f"Bearer {static_tok}"})
+
+        t_rest = asyncio.create_task(call_rest())
+
+        # 3) A2A real LedgerHandler.on_message_send
+        a2a_handler = a2a_front.LedgerHandler(rt)
+        a2a_ctx = ServerCallContext(state={"omnilink": (a2a_front.Caller("front-client", claims), "ns-a2a")})
+        a2a_req = a2a_pb2.SendMessageRequest(
+            message=a2a_pb2.Message(
+                message_id="m-1", role=a2a_pb2.ROLE_USER,
+                parts=[a2a_pb2.Part(text="hello")],
+            ),
+            configuration=a2a_pb2.SendMessageConfiguration(return_immediately=True),
+        )
+        t_a2a = asyncio.create_task(a2a_handler.on_message_send(a2a_req, a2a_ctx))
+
+        # 4) gRPC real GRPCFront.handle
+        grpc_aborted: list[tuple[Any, str]] = []
+
+        class _FakeGRPCContext:
+            def invocation_metadata(self):
+                return (("authorization", f"Bearer {static_tok}"), ("omnilink-namespace", "ns-grpc"))
+
+            def time_remaining(self):
+                return 30.0
+
+            def set_trailing_metadata(self, md):
+                pass
+
+            async def abort(self, code, message):
+                grpc_aborted.append((code, message))
+                raise grpc.RpcError(message)
+
+        async def _one_empty():
+            yield Empty().SerializeToString()
+
+        async def call_grpc():
+            gfront = grpc_front.GRPCFront(rt)
+            out = []
+            try:
+                async for msg in gfront.handle("/demo.PingService/Ping", _one_empty(), _FakeGRPCContext()):
+                    out.append(msg)
+            except grpc.RpcError:
+                pass
+            return out
+
+        t_grpc = asyncio.create_task(call_grpc())
+
+        # 5) Vault real Secrets.read
+        t_vault = asyncio.create_task(secrets_svc.read("front-client", ["secret/demo/app#tok"], values=True))
+
+        # Wait until ALL 5 real frontend requests have passed initial auth/admission and paused at the barrier!
+        await asyncio.wait_for(all_arrived.wait(), timeout=5.0)
+
+        # Commit Phase 1 retirement while all 5 real frontend requests are paused at the send boundary!
+        p1 = connectors.retire_phase1(inst["id"], by="root")
+        assert p1["state"] == ("retiring_pending_file_removal" if config_mode == "file" else "retiring")
+
+        # Release the barrier!
+        release_barrier.set()
+
+        # Verify ALL 5 real frontends refuse with ZERO upstream/Vault invocations!
+        with pytest.raises(ToolError):
+            await t_mcp
+        rest_resp = await t_rest
+        assert rest_resp.status_code in (401, 404)
+        with pytest.raises(InvalidParamsError):
+            await t_a2a
+        grpc_out = await t_grpc
+        assert grpc_out == [] and grpc_aborted and grpc_aborted[0][0] == grpc.StatusCode.PERMISSION_DENIED
+        with pytest.raises(SecretsError, match="suspended"):
+            await t_vault
+
+        assert adapters["mcp"].unary_calls == 0
+        assert adapters["rest"].unary_calls == 0
+        assert adapters["a2a"].task_starts == 0
+        assert adapters["grpc"].unary_calls == 0
+        assert vault_backend_calls == 0
+
+        # Verify deny audit records were emitted for all 4 protocol frontends!
+        deny_rows = store.query(
+            "SELECT capability_id, detail FROM audit_events WHERE principal_id = 'front-client' AND outcome = 'deny'"
+        )
+        denied_caps = {r["capability_id"] for r in deny_rows if r["capability_id"] is not None}
+        assert {"mcp:ns-mcp/ping", rest_cap_id, grpc_cap_id} <= denied_caps
+        # Agent-level A2A authorize logs capability_id = NULL with its own deny record.
+        assert any(r["capability_id"] is None for r in deny_rows)
+        assert len(deny_rows) >= 4
     finally:
         store.close()

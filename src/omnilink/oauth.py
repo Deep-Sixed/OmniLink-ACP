@@ -214,6 +214,7 @@ class _SignedIn:
     result: Any
     token: str
     expires_at: float
+    offered_principals: frozenset[str] | None = None
 
 
 def _loopback(host: str) -> bool:
@@ -272,13 +273,19 @@ class OmniLinkOAuth(OAuthProvider):
             register_evictor(self.evict_pending_for_principal)
 
     def evict_pending_for_principal(self, principal_id: str) -> int:
-        """Invalidate pending step-2 consent sessions whose host hint targeted a retired
-        principal so an administrator cannot rely on stale preselection (AG-12, CD-5)."""
+        """Invalidate pending step-2 consent sessions that offered, are asynchronously
+        loading, or hinted ``principal_id`` — independent of redirect-host hints (C0-R05)."""
         evicted = 0
         for pending in list(self._pending.values()):
-            if pending.admin or pending.signed_in is None:
+            signed_in = pending.signed_in
+            if pending.admin or signed_in is None:
                 continue
-            if principal_id in self.settings.principal_hints_for(str(pending.params.redirect_uri)):
+            offered = signed_in.offered_principals
+            if (
+                offered is None
+                or principal_id in offered
+                or principal_id in self.settings.principal_hints_for(str(pending.params.redirect_uri))
+            ):
                 pending.signed_in = None
                 evicted += 1
         return evicted
@@ -528,7 +535,15 @@ class OmniLinkOAuth(OAuthProvider):
 
     async def _choose(self, request_id: str, pending: _Pending, *, error: str = "",
                       status: int = 200) -> Response:
+        signed_in = pending.signed_in
+        if signed_in is None:
+            return _form(request_id, pending, status=401, error="Sign in again to approve this request.")
         principals, names, accounts, grant_counts = await asyncio.to_thread(self._choice_context)
+        # Revalidate after async load: retirement may have evicted signed_in while loading (C0-R05).
+        if not self._current(request_id, pending) or pending.signed_in is not signed_in:
+            pending.signed_in = None
+            return _form(request_id, pending, status=401, error="Sign in again to approve this request.")
+        signed_in.offered_principals = frozenset(principals)
         redirect_uri = str(pending.params.redirect_uri)
         hinted = [p for p in self.settings.principal_hints_for(redirect_uri) if p in principals]
         ambiguous = False
