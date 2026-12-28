@@ -134,6 +134,11 @@ class OAuthSettings:
         host = (urlsplit(redirect_uri).hostname or "").lower()
         return next((principal for h, principal in self.principal_hints if h == host), None)
 
+    def principal_hints_for(self, redirect_uri: str) -> list[str]:
+        """All principals hinted for ``redirect_uri``'s host, in order without duplicates."""
+        host = (urlsplit(redirect_uri).hostname or "").lower()
+        return list(dict.fromkeys(principal for h, principal in self.principal_hints if h == host))
+
     @property
     def scheme(self) -> str:
         return "https" if self.tls else "http"
@@ -209,6 +214,7 @@ class _SignedIn:
     result: Any
     token: str
     expires_at: float
+    offered_principals: frozenset[str] | None = None
 
 
 def _loopback(host: str) -> bool:
@@ -262,6 +268,27 @@ class OmniLinkOAuth(OAuthProvider):
         # Fetches for clients already kept, and for any other URL on a listed host.
         self._known_fetches, self._new_fetches = client_metadata.FetchBudget(), client_metadata.FetchBudget()
         self._pending: dict[str, _Pending] = {}
+        register_evictor = getattr(runtime, "register_pending_evictor", None)
+        if callable(register_evictor):
+            register_evictor(self.evict_pending_for_principal)
+
+    def evict_pending_for_principal(self, principal_id: str) -> int:
+        """Invalidate pending step-2 consent sessions that offered, are asynchronously
+        loading, or hinted ``principal_id`` — independent of redirect-host hints (C0-R05)."""
+        evicted = 0
+        for pending in list(self._pending.values()):
+            signed_in = pending.signed_in
+            if pending.admin or signed_in is None:
+                continue
+            offered = signed_in.offered_principals
+            if (
+                offered is None
+                or principal_id in offered
+                or principal_id in self.settings.principal_hints_for(str(pending.params.redirect_uri))
+            ):
+                pending.signed_in = None
+                evicted += 1
+        return evicted
 
     @property
     def state(self) -> OAuthState:
@@ -508,12 +535,72 @@ class OmniLinkOAuth(OAuthProvider):
 
     async def _choose(self, request_id: str, pending: _Pending, *, error: str = "",
                       status: int = 200) -> Response:
-        principals = await asyncio.to_thread(self._active_principals)
-        names = {r["id"]: r["display_name"] for r in await asyncio.to_thread(
-            self.runtime.store.query, "SELECT id, display_name FROM principals WHERE display_name IS NOT NULL")}
-        hint = self.settings.principal_hint(str(pending.params.redirect_uri))
-        return _choose_form(request_id, pending, principals, hint if hint in principals else None, names=names,
-                            error=error, status=status)
+        signed_in = pending.signed_in
+        if signed_in is None:
+            return _form(request_id, pending, status=401, error="Sign in again to approve this request.")
+        principals, names, accounts, grant_counts = await asyncio.to_thread(self._choice_context)
+        # Revalidate after async load: retirement may have evicted signed_in while loading (C0-R05).
+        if not self._current(request_id, pending) or pending.signed_in is not signed_in:
+            pending.signed_in = None
+            return _form(request_id, pending, status=401, error="Sign in again to approve this request.")
+        signed_in.offered_principals = frozenset(principals)
+        redirect_uri = str(pending.params.redirect_uri)
+        hinted = [p for p in self.settings.principal_hints_for(redirect_uri) if p in principals]
+        ambiguous = False
+        hint: str | None = None
+        if len(hinted) > 1:
+            ambiguous = True
+        elif len(hinted) == 1:
+            candidate = hinted[0]
+            acct = accounts.get(candidate)
+            if acct is not None:
+                same_provider = [p for p in principals
+                                 if accounts.get(p) is not None and accounts[p]["provider"] == acct["provider"]]
+                if len(same_provider) > 1:
+                    ambiguous = True
+                else:
+                    hint = candidate
+            else:
+                hint = candidate
+        return _choose_form(request_id, pending, principals, hint, names=names,
+                            accounts=accounts, grant_counts=grant_counts,
+                            ambiguous=ambiguous, error=error, status=status)
+
+    def _choice_context(self) -> tuple[list[str], dict[str, str], dict[str, dict[str, str]], dict[str, int]]:
+        """Post-login principal picker context: active principals (excluding retired
+        dedicated connectors), display names, linked provider accounts, and active grant counts."""
+        principals = self._active_principals()
+        with self.runtime.store.snapshot() as conn:
+            names = {r["id"]: r["display_name"] for r in conn.execute(
+                "SELECT id, display_name FROM principals WHERE display_name IS NOT NULL")}
+            accounts: dict[str, dict[str, str]] = {}
+            for r in conn.execute(
+                "SELECT ia.principal_id, pa.id AS account_id, pa.provider, pa.display_name "
+                "FROM identity_associations ia "
+                "JOIN provider_accounts pa ON pa.id = ia.provider_account_id "
+                "WHERE ia.state = 'active' AND pa.state = 'active'"
+            ):
+                accounts[r["principal_id"]] = {
+                    "id": r["account_id"], "provider": r["provider"], "display_name": r["display_name"],
+                }
+            for r in conn.execute(
+                "SELECT ci.principal_id, pa.id AS account_id, pa.provider, pa.display_name "
+                "FROM connector_instances ci "
+                "JOIN provider_accounts pa ON pa.id = ci.provider_account_id "
+                "WHERE ci.state NOT IN ('retiring', 'retiring_pending_file_removal', 'retired') "
+                "AND pa.state = 'active'"
+            ):
+                accounts.setdefault(r["principal_id"], {
+                    "id": r["account_id"], "provider": r["provider"], "display_name": r["display_name"],
+                })
+            grant_counts = {
+                r["principal_id"]: int(r["n"])
+                for r in conn.execute(
+                    "SELECT principal_id, COUNT(*) AS n FROM oauth_grants "
+                    "WHERE principal_id IS NOT NULL AND state = 'active' GROUP BY principal_id"
+                )
+            }
+        return principals, names, accounts, grant_counts
 
     def _active_principals(self) -> list[str]:
         registry = self.runtime.registry
@@ -800,19 +887,60 @@ code to <strong>{e(redirect_host)}</strong>. Approve only a request you started 
 
 
 def _choose_form(request_id: str, pending: _Pending, principals: list[str], hint: str | None, *,
-                 names: dict[str, str], error: str = "", status: int = 200) -> HTMLResponse:
-    """Step 2, shown only to a signed-in administrator: the enabled principals (by
-    display name and id), the hinted one (if any) selected; nothing is selected without a hint."""
+                 names: dict[str, str], accounts: dict[str, dict[str, str]] | None = None,
+                 grant_counts: dict[str, int] | None = None, ambiguous: bool = False,
+                 error: str = "", status: int = 200) -> HTMLResponse:
+    """Step 2, shown only to a signed-in administrator: the enabled principals (grouped by
+    provider account when identity records exist, showing display name, id, and active grant
+    counts), the unambiguous hinted one (if any) selected; nothing is selected without a hint
+    or when multiple accounts match the same provider/host (CD-5)."""
     e = html.escape
     signed_in = pending.signed_in
     redirect_host = urlsplit(str(pending.params.redirect_uri)).netloc
-    options = "".join(f'<option value="{e(p)}"{" selected" if p == hint else ""}>'
-                      f'{e(f"{names[p]} ({p})" if p in names else p)}</option>'
-                      for p in principals)
+    accounts = accounts or {}
+    grant_counts = grant_counts or {}
+
+    def _option(p: str) -> str:
+        base = f"{names[p]} ({p})" if p in names else p
+        active = grant_counts.get(p, 0)
+        if active > 0 and accounts:
+            suffix = "1 active grant" if active == 1 else f"{active} active grants"
+            label = f"{base} — {suffix}"
+        else:
+            label = base
+        return f'<option value="{e(p)}"{" selected" if p == hint else ""}>{e(label)}</option>'
+
+    has_groups = any(p in accounts for p in principals)
+    if has_groups:
+        grouped: dict[tuple[str, str, str], list[str]] = {}
+        unassigned: list[str] = []
+        for p in principals:
+            acct = accounts.get(p)
+            if acct is None:
+                unassigned.append(p)
+            else:
+                key = (acct["provider"], acct["display_name"], acct["id"])
+                grouped.setdefault(key, []).append(p)
+        parts: list[str] = []
+        for (provider, acct_name, acct_id), members in sorted(grouped.items()):
+            group_label = f"{provider}: {acct_name} ({acct_id})"
+            parts.append(f'<optgroup label="{e(group_label)}">{"".join(_option(p) for p in members)}</optgroup>')
+        if unassigned:
+            parts.append(f'<optgroup label="Unassigned clients">{"".join(_option(p) for p in unassigned)}</optgroup>')
+        options = "".join(parts)
+    else:
+        options = "".join(_option(p) for p in principals)
+
     placeholder = "" if hint else '<option value="" selected disabled>Choose a client</option>'
     chooser = (f'<label>OmniLink client (principal) whose grants this client will use '
                f'<select name="principal" required>{placeholder}{options}</select></label>'
                if principals else "<p>No OmniLink client is enabled. Enable one, then start again.</p>")
+    if hint:
+        hint_note = "<p class='small'>Preselected for this client's address.</p>"
+    elif ambiguous:
+        hint_note = "<p class='small'>Multiple accounts match this provider: choose the account explicitly.</p>"
+    else:
+        hint_note = ""
     body = f"""
 <p>Signed in as <strong>{e(signed_in.result.identity.id)}</strong>.
 <strong>{e(pending.client_name)}</strong> will receive a code at <strong>{e(redirect_host)}</strong>.</p>
@@ -822,7 +950,7 @@ def _choose_form(request_id: str, pending: _Pending, principals: list[str], hint
 <input type="hidden" name="form_token" value="{e(pending.form_token)}">
 <input type="hidden" name="signed_in" value="{e(signed_in.token)}">
 <fieldset><legend>Act as</legend>{chooser}</fieldset>
-{"<p class='small'>Preselected for this client's address.</p>" if hint else ""}
+{hint_note}
 <button name="action" value="approve"{"" if principals else " disabled"}>Approve</button>
 <button name="action" value="deny" formnovalidate>Deny</button>
 </form>

@@ -137,6 +137,9 @@ class Runtime:
         self.state = SyncState()
         self.lock = InstanceLock(self.database)
         self.store: Store | None = None
+        self.reconciler = None
+        self.connectors = None
+        self._evict_pending_callbacks: list = []
         self.last_report: SyncReport | None = None
         self.sweeps = 0
         self._tasks: list[asyncio.Task] = []
@@ -148,6 +151,16 @@ class Runtime:
         self._discovered: dict[str, int] = {}           # upstream ID -> revision discovered by this process
         self.unexposed: list[str] = []
         self.established = False      # registry mode: every upstream discovered and exposable once
+
+    def register_pending_evictor(self, callback) -> None:
+        """Register an in-process OAuth pending-consent evictor called after connector retirement."""
+        if callback not in self._evict_pending_callbacks:
+            self._evict_pending_callbacks.append(callback)
+
+    def _evict_pending(self, principal_id: str) -> None:
+        for callback in list(self._evict_pending_callbacks):
+            with contextlib.suppress(Exception):
+                callback(principal_id)
 
     # -- start and stop --------------------------------------------------------------------------
 
@@ -199,6 +212,14 @@ class Runtime:
                 self.dispatcher.hooks.static.extend(self.plugins.hooks)
             self.ledger = TaskLedger(self.dispatcher)
             self.admins = Admins(self.store, self.registry.audit)
+            from .connectors import Connectors, RetirementReconciler
+            self.reconciler = RetirementReconciler(self.store, self.registry, self.delegations, self.credentials)
+            self.connectors = Connectors(
+                self.store, self.registry, self.reconciler,
+                on_evict_pending=self._evict_pending,
+                request_sweep=self.request_sweep,
+                run_job=self.job,
+            )
             if self.mode == "registry":
                 # The registry is the only source of truth: the file is never read. A
                 # failed discovery starts degraded (data plane fail-closed) so the
@@ -234,6 +255,7 @@ class Runtime:
                     raise StartupError("tools cannot be exposed over MCP: " + "; ".join(problems))
                 self.established = True
             await self.ledger.reconcile()                     # 5
+            await self.reconciler.reconcile_all()             # 5b: finish/retry connector retirements before serving
             self._revision = None                     # the first sweep runs at once
         except BaseException:
             await self.stop()
@@ -293,10 +315,9 @@ class Runtime:
                 continue
         raise SyncSuperseded("the configuration file kept changing during the sync")
 
-    def job(self, coro) -> "asyncio.Future":
-        """Run a change (or a migration) as a tracked job: the caller's cancellation
-        never reaches it (it keeps its locks until its worker thread is done), and
-        ``stop`` waits for it before closing the store."""
+    def _track_job(self, coro) -> "asyncio.Future":
+        """Track and shield an async job in ``self._jobs`` so ``stop`` drains it before
+        closing the store or releasing ``InstanceLock``."""
         if self._stopping:
             coro.close()
             raise Stopping("the gateway is stopping")
@@ -304,6 +325,12 @@ class Runtime:
         self._jobs.add(task)
         task.add_done_callback(self._jobs.discard)
         return asyncio.shield(task)
+
+    def job(self, coro) -> "asyncio.Future":
+        """Run a change (or a migration) as a tracked job: the caller's cancellation
+        never reaches it (it keeps its locks until its worker thread is done), and
+        ``stop`` waits for it before closing the store."""
+        return self._track_job(coro)
 
     def _undiscovered(self) -> dict[str, str]:
         """Active, enabled MCP upstreams this process has not discovered at their
@@ -428,7 +455,24 @@ class Runtime:
         for problem in self.unexposed:
             _log.error("Not exposed: %s", problem)
         await self.sweep()
+        await self.reconcile_connectors()
         return report
+
+    async def reconcile_connectors(self) -> list[dict]:
+        """Run shared connector retirement reconciliation as a tracked, cancellation-safe
+        job so ``stop()`` drains every in-flight SQLite/filesystem operation before
+        closing the store and releasing ``InstanceLock`` (C0-R03)."""
+        if self.reconciler is None or self._stopping:
+            return []
+        try:
+            return await self._track_job(self.reconciler.reconcile_all())
+        except Stopping:
+            return []
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log.error("Connector retirement reconciliation failed (%s); it will be retried", type(exc).__name__)
+            return []
 
     def request_sweep(self) -> None:
         """Schedule a sweep now (after a committed change); tracked until ``stop``."""
@@ -486,6 +530,9 @@ class Runtime:
                 # Read off the event loop: the store's lock is held for a whole
                 # transaction, and a change's transaction must never stall the loop.
                 revision = await asyncio.to_thread(self.registry.policy_revision)
-                if revision != self._revision or loop.time() - last_sweep >= self.intervals.sweep:
+                periodic = loop.time() - last_sweep >= self.intervals.sweep
+                if revision != self._revision or periodic:
                     last_sweep = loop.time()
                     await self.sweep()
+                    if periodic:
+                        await self.reconcile_connectors()
