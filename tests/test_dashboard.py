@@ -315,6 +315,7 @@ async def test_a_viewer_reads_everything_and_is_offered_no_change(registry_conso
     for view in ('upstreams', 'capabilities', 'clients', 'grants', 'approvals', 'oauth', 'endpoints', 'delegations'):
         await c.go(view)
         assert await c.page.locator('main button[data-action]').count() == 0, view
+        assert await c.page.locator('#bulk-permissions').count() == 0, view
         assert await c.page.locator('main textarea, #new-client').count() == 0, view
     await c.go('capabilities')
     assert await c.page.locator('tr[data-capability="mcp:mock/echo"]').count() == 1
@@ -1210,3 +1211,107 @@ async def test_the_oauth_view_lists_grants_and_revokes_them(tmp_path):
         assert {g['id']: g['state'] for g in OAuthState(c.runtime.store, None).grants()}[other] == 'revoked'
         await c.page.wait_for_selector('main[data-ready="oauth"]')
         assert 'Revoked' in await c.page.locator(f'tr[data-oauth-grant="{other}"]').inner_text()
+
+
+async def bulk_panel(c, mode='grant'):
+    await c.go('capabilities')
+    panel = c.page.locator('#bulk-permissions')
+    await panel.locator('summary').click()
+    await panel.locator('#bulk-client').select_option('bob')
+    await panel.locator('#bulk-upstream').select_option('mock')
+    await panel.locator('#bulk-mode').select_option(mode)
+    return panel
+
+
+@browser_test
+async def test_bulk_clone_review_and_revoke(registry_console):
+    c = registry_console
+    await c.sign_in(c.setup.tokens['admin'])
+    panel = await bulk_panel(c)
+    await panel.locator('#bulk-source').select_option('alice')
+    await panel.get_by_text('Clone Permissions', exact=True).click()
+    assert await panel.locator('input:checked').count() == 3
+    await panel.locator('#bulk-apply').click()
+    assert await panel.locator('.bulk-review li').count() == 3
+    assert not c.runtime.registry.grants_for([('principal', 'bob')])
+    await panel.locator('input[value="mcp:mock/fail"]').uncheck()
+    assert await panel.get_by_text('Confirm changes').count() == 0
+    await panel.locator('#bulk-apply').click()
+    await panel.get_by_text('Confirm changes').click()
+    assert 'Grant 2 for bob on mock completed' in await c.notice()
+    assert await c.tool(c.setup.bob, 'test') == 'test'
+    panel = await bulk_panel(c, 'revoke')
+    await panel.get_by_text('Select all', exact=True).click()
+    await panel.locator('#bulk-apply').click()
+    await panel.get_by_text('Confirm changes').click()
+    assert 'Revoke 2 for bob on mock completed' in await c.notice()
+    assert [g.target for g in c.runtime.registry.grants_for([('principal', 'bob')]) if g.state == 'active'] == ['mock']
+
+
+@browser_test
+async def test_bulk_grant_all_stops_on_changed_authority(registry_console):
+    c = registry_console
+    await c.sign_in(c.setup.tokens['admin'])
+    panel = await bulk_panel(c)
+    await panel.get_by_text('Grant All', exact=True).click()
+    await panel.locator('#bulk-apply').click()
+    n = await panel.locator('.bulk-review li').count()
+    assert n >= 3
+    upstream = c.runtime.registry.active_upstream('mock')
+    c.runtime.registry.update_upstream(upstream.id, destination={**upstream.destination, 'env': {'PROBE': 'x'}})
+    await panel.get_by_text('Confirm changes').click()
+    notice = await c.notice()
+    assert 'Permissions changed' in notice or ('Completed 0' in notice and f'Unattempted {n - 1}.' in notice)
+    assert not c.runtime.registry.grants_for([('principal', 'bob')])
+
+
+@browser_test
+async def test_bulk_templates_use_exact_ids_and_reset(registry_console):
+    c = registry_console
+    await c.sign_in(c.setup.tokens['admin'])
+
+    async def catalogue(route):
+        response = await route.fetch()
+        sample = (await response.json())[0]
+        await route.fulfill(json=[dict(sample, capability_id='mcp:cb/' + name)
+                                  for name in ('read_file', 'run_command', 'read_file_extra')])
+
+    await c.page.route('**/api/v1/capabilities', catalogue)
+    await c.go('capabilities')
+    panel = c.page.locator('#bulk-permissions')
+    await panel.locator('summary').click()
+    await panel.locator('#bulk-client').select_option('bob')
+    await panel.locator('#bulk-upstream').select_option('cb')
+    await panel.get_by_text('Read-only', exact=True).click()
+    assert await panel.locator('input:checked').count() == 1
+    assert await panel.locator('input:checked').input_value() == 'mcp:cb/read_file'
+    await panel.get_by_text('Development', exact=True).click()
+    assert await panel.locator('input:checked').count() == 2
+    assert await panel.locator('input[value="mcp:cb/run_command"]').is_checked()
+    await panel.locator('#bulk-client').select_option('alice')
+    assert await panel.locator('input:checked').count() == 0
+
+
+@browser_test
+async def test_bulk_stops_after_partial_success(registry_console):
+    c = registry_console
+    await c.sign_in(c.setup.tokens['admin'])
+    panel = await bulk_panel(c)
+    requests = []
+
+    async def stop_second(route):
+        if route.request.method == 'POST':
+            requests.append(route.request.post_data_json['capability'])
+            if len(requests) == 2:
+                await route.fulfill(status=409, json={'error': 'changed'})
+                return
+        await route.continue_()
+
+    await c.page.route('**/api/v1/grants', stop_second)
+    await panel.get_by_text('Grant All', exact=True).click()
+    await panel.locator('#bulk-apply').click()
+    await panel.get_by_text('Confirm changes').click()
+    assert 'Completed 1. Stopped at' in await c.notice()
+    assert len(requests) == 2
+    assert [g.target for g in c.runtime.registry.grants_for([('principal', 'bob')])
+            if g.target_kind == 'capability'] == requests[:1]
