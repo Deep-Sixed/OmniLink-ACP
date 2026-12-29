@@ -244,7 +244,7 @@ class Secrets:
                   mac: str | None = None) -> str:
         """The approved entry for exactly this operation, not yet released; or the
         operation is held (once) and refused."""
-        found = self.approvals.approved(principal, operation, target, cas=cas, mac=mac)
+        found = self.approvals.approved(principal, operation, target, route=_ROUTE.get(), cas=cas, mac=mac)
         if found is not None:
             return found
         self.approvals.hold(principal, operation, target, cas=cas, mac=mac, interface=_INTERFACE.get(),
@@ -311,7 +311,8 @@ class Secrets:
         asks): if any name is refused, nothing is read from the backend. For ``status``,
         KV v2 requires reading the secret's data endpoint inside OmniLink to verify
         per-field presence; the value is discarded immediately and never returned,
-        logged, or audited."""
+        logged, or audited. Under a grant that needs approval for reads, ``status`` needs
+        a current approval but does not use it up: that is left for the ``get``."""
         prepared = await self._prepare(principal, names, "read")
         if strict and any(not isinstance(loc, Location) for _, loc, _ in prepared):
             prepared = [(n, loc if not isinstance(loc, Location) else "not_read", None) for n, loc, _ in prepared]
@@ -319,7 +320,9 @@ class Secrets:
         allowed = [(n, loc) for n, loc, _ in prepared if isinstance(loc, Location)]
         await asyncio.to_thread(self._limit, principal, "read", len(allowed)) if allowed else None
         entries = [e for _, loc, e in prepared if isinstance(loc, Location) and e is not None]
-        if strict:
+        if not values:
+            pass                                                       # nothing is released
+        elif strict:
             try:
                 await asyncio.to_thread(self._release, entries)        # all the batch's approvals, or none
             except SecretsError:

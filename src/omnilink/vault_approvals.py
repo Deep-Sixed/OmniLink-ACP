@@ -31,7 +31,7 @@ MAX_PENDING = 200
 OPERATIONS = ("read", "list", "write", "delete")
 DECISIONS = ("approve", "deny")
 KEY_NAME = "vault-approvals.key"
-_REVIEW_VERSION = "omnilink-vault-approval-v1"
+_REVIEW_VERSION = "omnilink-vault-approval-v2"         # v2: the route is part of what is approved
 
 
 class ApprovalError(ValueError):
@@ -45,7 +45,7 @@ def _iso(when: datetime) -> str:
 def review_token(row: Any) -> str:
     """What the owner approves: the entry exactly as shown. Not the MAC."""
     payload = json.dumps([_REVIEW_VERSION, row["id"], row["principal_id"], row["operation"], row["target"],
-                          row["cas"], row["created_at"], row["expires_at"]], separators=(",", ":"))
+                          row["cas"], row["route"], row["created_at"], row["expires_at"]], separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -180,13 +180,15 @@ class Approvals:
                      " AND expires_at <= ?", (stamp, stamp))
 
     @staticmethod
-    def _match(cas: int | None, mac: str | None) -> tuple[str, tuple]:
-        return " AND cas IS ? AND value_mac IS ?", (cas, mac)
+    def _match(cas: int | None, mac: str | None, route: str) -> tuple[str, tuple]:
+        return " AND cas IS ? AND value_mac IS ? AND route = ?", (cas, mac, route)
 
-    def approved(self, principal: str, operation: str, target: str, *, cas: int | None = None,
+    def approved(self, principal: str, operation: str, target: str, *, route: str, cas: int | None = None,
                  mac: str | None = None) -> str | None:
-        """The id of an approved, unexpired entry for exactly this operation, or None."""
-        where, params = self._match(cas, mac)
+        """The id of an approved, unexpired entry for exactly this operation on this route,
+        or None. One principal can come by both routes: what the owner approved for a
+        local agent is never released to a cloud agent, or the other way round."""
+        where, params = self._match(cas, mac, route)
         row = self.store.query_one(
             "SELECT id FROM vault_held WHERE state = 'approved' AND principal_id = ? AND operation = ? AND target = ?"
             + where + " AND expires_at > ? ORDER BY created_at LIMIT 1",
@@ -199,7 +201,7 @@ class Approvals:
         is full for this principal or in all: the operation is still refused."""
         if operation not in OPERATIONS:
             raise ValueError("unknown operation")
-        where, params = self._match(cas, mac)
+        where, params = self._match(cas, mac, route)
         with self.store.transaction() as conn:
             self._expire(conn)
             found = conn.execute(

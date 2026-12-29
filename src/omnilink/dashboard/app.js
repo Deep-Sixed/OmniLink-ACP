@@ -1492,7 +1492,7 @@
     const blocked = allowed ? null : registryMode(ctx) ? 'The approve permission is not held: the API would refuse it.'
       : 'File mode: decide offline with omnilink-admin vault-approve ID --review TOKEN, or vault-deny ID.';
     const decide = (e, decision) => async () => {
-      const what = `${HELD_OPERATION[e.operation] || e.operation} ${e.target} for ${e.principal}`;
+      const what = `${HELD_OPERATION[e.operation] || e.operation} ${e.target} for ${e.principal} on the ${e.route} route`;
       if (!live(ctx) || !window.confirm(decision === 'approve'
         ? `Approve ${what}? It runs once, when ${e.principal} retries it.` : `Deny ${what}?`)) return;
       const body = decision === 'approve' ? {id: e.id, decision, review: e.review} : {id: e.id, decision};
@@ -1515,7 +1515,8 @@
                       title: blocked, onclick: decide(e, 'deny')}))));
     return panel('Vault operations',
       el('span', {class: 'muted', text: 'Operations a grant holds for the owner. Approving binds to the review token ' +
-        'shown (the principal, operation, target, version and times) and releases the operation once, after every ' +
+        'shown (the principal, operation, target, version, route and times) and releases the operation once, on the ' +
+        'route it was asked on (public: cloud agents signed in with OAuth; private: everything else), after every ' +
         'other check; a held write also only runs with the value it was held with. Held entries expire after 24 hours.'}),
       el('div', {id: 'vault-held'}, table(['Principal', 'Operation', 'Target', 'Expects', 'Via', 'Held → expires',
                                            'Review', ''], rows, 'No vault operation is held.')));
