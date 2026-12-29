@@ -312,3 +312,8 @@ pre { margin: 0; background: var(--color-bg); padding: 10px; white-space: pre-wr
 .scope { display: inline-flex; gap: 4px; align-items: center; font-size: 13px; }
 ol.steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
 .panel h3 { font-size: 15px; margin: 6px 0 0; }
+
+#bulk-permissions summary { cursor: pointer; font-weight: 600; }
+.bulk-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin: 14px 0; }
+.bulk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 8px; margin-bottom: 12px; }
+.bulk-grid, .bulk-review { max-height: 35vh; overflow: auto; overflow-wrap: anywhere; }

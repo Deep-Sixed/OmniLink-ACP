@@ -54,6 +54,31 @@ Install the bridge separately from `omnilink-acp`. For agents that need separate
 permissions or audit trails, use a dedicated OS account and OmniLink principal
 for each agent. See the [setup and isolation limits](clients/mcpfs-bridge/qualification.md).
 
+## Bulk permissions
+
+In registry mode, open **Capabilities → Bulk permissions**. Choose one target client,
+one upstream and an action. Select tools individually or start with a preset.
+
+- **Grant All** selects missing eligible capabilities in the current catalogue. Future
+  tools require another review.
+- **Clone Permissions** selects the source client's active direct allows bound to
+  the current upstream and tool revisions. This is a one-time selection. It preserves
+  existing target grants and leaves out denies, credentials, devices and OAuth consent.
+  The target may have different restrictions, so compare the reviewed tools carefully.
+- For a ContextBridge upstream named `cb`, **Read-only** selects known inspection,
+  search and file-reading tools. **Development** adds file changes and process tools,
+  including arbitrary command execution. Use these presets only with a trusted
+  catalogue and review the metadata. Tool names alone cannot guarantee behavior.
+- **Revoke** removes the selected active capability allows by grant ID. It leaves
+  the upstream grant in place.
+
+Review the exact list and confirm. A grant can also enable the required upstream.
+Suspended permissions still require the usual approval workflow. The dashboard
+rechecks the client list and upstream grants before starting. Each request gets its
+own authorization and audit checks. Concurrent changes remain possible during the
+batch. If a request fails, earlier changes remain in place and the batch stops.
+Refresh **Grants** before retrying, especially after a connection failure.
+
 ## Development
 
 The [CI workflow](.github/workflows/ci.yml) runs the core, browser, sandbox,

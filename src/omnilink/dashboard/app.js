@@ -1295,6 +1295,133 @@
       .every(k => a[k] === b[k]);
   }
 
+  // Exact IDs only. A new tool never joins a limited template by name similarity.
+  const READ_TOOLS = ['get_file_info', 'get_system_info', 'list_devices', 'list_directory',
+    'read_document', 'read_file', 'search_code', 'search_files'];
+  const DEV_TOOLS = [...READ_TOOLS, 'create_directory', 'edit_block', 'write_file', 'run_command',
+    'start_process', 'read_process_output', 'list_processes'];
+
+  function bulkPermissions(ctx, caps, grants, clients, stale) {
+    const approve = can(ctx, 'approve'), revoke = can(ctx, 'revoke');
+    const option = (value, text = value) => el('option', {value, text});
+    const picker = (id, choices) => el('select', {id: 'bulk-' + id}, option('', 'Choose…'), choices.map(v => option(v)));
+    const target = picker('client', clients.map(c => c.id));
+    const upstream = picker('upstream', [...new Set(caps.map(c => namespaceOf(c.capability_id)))].sort());
+    const mode = el('select', {id: 'bulk-mode'}, approve ? option('grant', 'Grant') : null,
+      revoke ? option('revoke', 'Revoke') : null);
+    const list = el('div', {id: 'bulk-list'});
+    const controls = el('div', {class: 'bulk-controls'}, field('Target client', target),
+      field('Upstream', upstream), field('Action', mode));
+    const box = el('details', {class: 'panel', id: 'bulk-permissions'},
+      el('summary', {text: 'Bulk permissions'}), controls, list);
+
+    function draw() {
+      clear(list);
+      const client = target.value, ns = upstream.value, adding = mode.value === 'grant';
+      if (!client || !ns) return;
+      const mine = principalGrants(grants, client).filter(g => touches(g, ns) && g.state !== 'revoked');
+      const held = mine.filter(g => g.state === 'active' && g.target_kind === 'capability');
+      const hasUpstream = mine.some(g => g.target_kind === 'upstream' && g.state === 'active');
+      if (adding && (stale.has(ns) || !clients.some(c => c.id === client && c.enabled) ||
+          mine.some(g => g.target_kind === 'upstream' && g.state === 'suspended') ||
+          (!hasUpstream && held.length))) {
+        list.append(lede('Review the client, upstream and existing grants individually before granting access.'));
+        return;
+      }
+      const entries = adding ? caps.filter(c => namespaceOf(c.capability_id) === ns && c.authority &&
+        !mine.some(g => g.target_kind === 'capability' && g.target === c.capability_id))
+        .map(c => ({id: c.capability_id, authority: c.authority})) :
+        held.map(g => ({id: g.target, grant: g.id}));
+      if (!entries.length) {
+        list.append(lede('No eligible capability changes.'));
+        return;
+      }
+      const checks = entries.map(e => el('input', {type: 'checkbox', value: e.id}));
+      const review = el('div', {class: 'section'});
+      const apply = el('button', {class: 'btn btn-primary', id: 'bulk-apply', disabled: true});
+      const update = () => {
+        clear(review);
+        const n = checks.filter(c => c.checked).length;
+        apply.disabled = !n;
+        apply.textContent = 'Review ' + n + ' changes';
+      };
+      const select = predicate => {
+        checks.forEach((c, i) => { c.checked = predicate(entries[i]); });
+        update();
+      };
+      const action = (text, onclick) => el('button', {type: 'button', class: 'btn btn-secondary', text, onclick});
+      const bar = el('div', {class: 'bulk-controls'},
+        action(adding ? 'Grant All' : 'Select all', () => select(() => true)),
+        action('Clear', () => select(() => false)));
+      if (adding) {
+        const source = picker('source', clients.filter(c => c.enabled && c.id !== client).map(c => c.id));
+        const clone = action('Clone Permissions', () => {
+          const active = principalGrants(grants, source.value).filter(g => g.state === 'active');
+          select(e => active.some(g => g.target_kind === 'upstream' && g.target === ns &&
+            g.upstream_id === e.authority.upstream_id && g.upstream_revision === e.authority.upstream_revision) &&
+            active.some(g => g.target_kind === 'capability' && g.target === e.id &&
+              sameAuthority(e.authority, {...g, activation: g.capability_activation})));
+        });
+        clone.disabled = true;
+        source.onchange = () => { clone.disabled = !source.value; select(() => false); };
+        bar.append(field('Copy active allows from', source), clone);
+        if (ns === 'cb') {
+          for (const [label, names] of [['Read-only', READ_TOOLS], ['Development', DEV_TOOLS]]) {
+            bar.append(action(label, () => select(e => names.some(name => e.id === 'mcp:cb/' + name))));
+          }
+        }
+      }
+      list.append(lede(adding ? 'Select missing allows only. Cloning omits denies, credentials and delegations. ' +
+        'Development includes command execution. Review the exact tools before applying.' :
+        'Only active capability allows are listed. Upstream access and other grants remain unchanged.'),
+        bar, el('div', {class: 'bulk-grid', onchange: update}, entries.map((e, i) =>
+          el('label', {class: 'check'}, checks[i], e.id, adding ? null : ' #' + e.grant))), apply, review);
+      update();
+      apply.onclick = () => {
+        const chosen = entries.filter((e, i) => checks[i].checked);
+        const summary = (adding ? 'Grant ' : 'Revoke ') + chosen.length + ' for ' + client + ' on ' + ns;
+        const steps = chosen.map(e => adding ?
+          {method: 'POST', path: '/grants', body: {client, capability: e.id, authority: e.authority}, label: e.id} :
+          {method: 'DELETE', path: '/grants/' + e.grant, body: {}, label: e.id + ' #' + e.grant});
+        const confirm = action('Confirm changes', async () => {
+          if (!live(ctx) || !confirm.isConnected) return;
+          // Recheck the snapshot before the first write. Each POST still checks
+          // its own authority server-side, including changes during the batch.
+          confirm.disabled = true;
+          let current;
+          try {
+            current = await load(ctx, '/grants', '/clients');
+          } catch (_) {
+            if (live(ctx)) notify('Unable to verify permissions. Reload before retrying.', false);
+            return;
+          }
+          if (!live(ctx) || !confirm.isConnected) return;
+          const relevant = rows => rows && rows.filter(g => touches(g, ns));
+          if (JSON.stringify(relevant(current[0])) !== JSON.stringify(relevant(grants)) ||
+              JSON.stringify(current[1]) !== JSON.stringify(clients)) {
+            notify('Permissions changed or unavailable. Review the refreshed selection.', false);
+            await render();
+            return;
+          }
+          const result = await changeBatch(ctx, steps);
+          if (!result || !live(ctx)) return;
+          notify(result.stopped ? summary + '. Completed ' + result.done.length + '. Stopped at ' +
+            result.stopped + '. Unattempted ' + result.notAttempted.length + '.' : summary + ' completed.', !result.stopped);
+          await render();
+        });
+        clear(review).append(el('h3', {text: summary}),
+          lede((adding && !hasUpstream ? 'This also grants upstream access. ' : '') +
+            'Each change is audited separately. A failure stops the batch and leaves earlier changes in place.'),
+          el('ol', {class: 'bulk-review'}, chosen.map(e => el('li', {}, e.id,
+            adding ? ' — ' + authorityText(e.authority) : ' #' + e.grant))),
+          confirm, action('Cancel', () => clear(review)));
+      };
+    }
+    controls.addEventListener('change', draw);
+    return box;
+  }
+
+
   VIEW_BUILDERS.capabilities = async (ctx, content) => {
     const granting = registryMode(ctx) && can(ctx, 'approve');
     const [caps, grants, clients] = await load(ctx, '/capabilities', '/grants', '/clients');
@@ -1309,6 +1436,9 @@
       'until granted. A grant binds to the authority shown (upstream revision, capability revision, activation) and ' +
       'is refused if it changed; granting from a metadata review binds it to exactly what was reviewed and is preferred. ' +
       'Raw upstream metadata is admin-only and labelled untrusted.'));
+    if (registryMode(ctx) && (granting || can(ctx, 'revoke')) && clients && grants && ctx.session.health) {
+      content.append(bulkPermissions(ctx, caps, grants, clients, stale));
+    }
     const rows = (caps || []).map(c => {
       const ns = namespaceOf(c.capability_id);
       // Recorded active allow grants on this capability (not effective access: the data
