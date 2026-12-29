@@ -37,7 +37,7 @@ TOOLS: dict[str, tuple[str, dict, bool]] = {
     "omnilink_vault_status": (
         "Whether each named secret field is present and non-empty. OmniLink checks the backend data endpoint "
         "internally (required by KV v2 for field-level presence) and discards the value without returning, "
-        "logging, or auditing it.",
+        "logging, or auditing it. approval_required: held for the owner; ask again after it is approved.",
         {"type": "object", "additionalProperties": False, "required": ["names"],
          "properties": {"names": {"type": "array", "items": NAME, "minItems": 1, "maxItems": 25}}}, True),
     "omnilink_vault_get": (
@@ -104,8 +104,9 @@ class VaultTool(Tool):
         try:
             if self.name == "omnilink_vault_status":
                 names = await secrets.read(principal, arguments.get("names"), values=False)
-                # present, missing, or not_allowed (unmapped and ungranted names alike).
-                shown = {"ok": "present", "missing": "missing", "invalid": "invalid"}
+                # Else not_allowed (unmapped and ungranted names alike).
+                shown = {"ok": "present", "missing": "missing", "invalid": "invalid",
+                         "approval_required": "approval_required", "unavailable": "unavailable"}
                 structured = {"names": {n: shown.get(e["outcome"], "not_allowed") for n, e in names.items()}}
                 text = json.dumps(structured, sort_keys=True)
             elif self.name == "omnilink_vault_get":

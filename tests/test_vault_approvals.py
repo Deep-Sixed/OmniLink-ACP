@@ -6,18 +6,21 @@ holds operations; the owner approves exactly what is shown, and the same operati
 then released once. Every other check still applies at release. No value or MAC is ever
 shown, returned or audited.
 """
+import asyncio
 import contextlib
 import json
 import os
 import stat
 import urllib.error
 
+import httpx
 import pytest
 from test_vault_secrets_api import URL, VALUE, api, server  # noqa: F401  (fixtures)
 
 from omnilink.auth import hash_token, new_token
 from omnilink.core.registry import Registry
 from omnilink.core.store import Store
+from omnilink.vault import VaultClient, VaultError
 from omnilink.vault_approvals import (MAX_PENDING_PER_PRINCIPAL, ApprovalError, Approvals, review_token,
                                       view)
 
@@ -256,8 +259,6 @@ def test_url_is_loopback():
 
 def test_the_offline_commands_list_approve_and_deny(server, tmp_path, capsys):  # noqa: F811
     """omnilink-admin vault-approvals, vault-approve ID --review TOKEN and vault-deny ID."""
-    import asyncio
-
     from test_front import Setup
 
     from omnilink import admin
@@ -558,3 +559,112 @@ async def test_a_presence_check_does_not_use_up_an_approval(server, tmp_path, st
         # Used by the read: now both are held again.
         assert (await a.call('get', read)).json()['names'][name] == {'outcome': 'approval_required'}
         assert (await a.call('status', {'names': [name]})).json()['names'][name] == {'outcome': 'approval_required'}
+
+
+def _states(a):
+    return {r['id']: r['state'] for r in a.runtime.store.query('SELECT id, state FROM vault_held')}
+
+
+@contextlib.contextmanager
+def _outage(reason):
+    """The backend answers nothing but ``reason``, as when it is sealed or unreachable."""
+    async def refuse(self, method, path, **_):
+        if reason == 'sealed':
+            return httpx.Response(503, json={'errors': ['Vault is sealed']})
+        raise VaultError(reason)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(VaultClient, '_request', refuse)
+        yield
+
+
+OPERATIONS = {'get': {'names': ['secret/qg/api#token']}, 'get strict': {'names': ['secret/qg/api#token'], 'strict': True},
+              'list': {'prefix': 'secret/qg/'}, 'meta': {'name': 'secret/qg/api'},
+              'set': {'name': 'secret/qg/outage/new#token', 'value': VALUE, 'cas': 0},
+              'set again': {'name': 'secret/qg/outage/kept#token', 'value': VALUE, 'cas': 1},
+              'delete': {'name': 'secret/qg/outage/gone'}}
+
+
+@pytest.mark.parametrize('case', OPERATIONS)
+@pytest.mark.parametrize('reason', ['sealed', 'unavailable'])
+async def test_an_outage_does_not_use_up_an_approval(server, tmp_path, case, reason):  # noqa: F811
+    operation, body = case.split()[0], OPERATIONS[case]
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['read', 'list', 'write', 'delete'], approval='reads', created_by='test')
+        with contextlib.suppress(urllib.error.HTTPError):                # there already, from another case
+            server.api('POST', 'secret/data/qg/outage/kept', {'data': {'token': 'kept'}, 'options': {'cas': 0}})
+        await a.call(operation, body)
+        (entry,) = _held(a)
+        _decide(a, entry['id'])
+        # Signed in already, so it is the operation the outage meets, not the login.
+        identity = a.runtime.store.query_one("SELECT * FROM vault_identities WHERE principal_id = 'alice'")
+        await a.secrets._client(identity)._ensure_token()
+        with _outage(reason):
+            assert (await a.call(operation, body)).json() == {'error': reason}
+        assert _states(a) == {entry['id']: 'approved'}
+        # The backend is back: the same operation runs, on the same approval, once.
+        done = await a.call(operation, body)
+        assert 'approval_required' not in done.text and 'sealed' not in done.text and 'unavailable' not in done.text
+        assert _states(a) == {entry['id']: 'released'}
+
+
+async def test_a_sealed_backend_keeps_the_approval_until_it_is_unsealed(tmp_path_factory, tmp_path):
+    """The same against each real backend, sealed and unsealed, with a token already held."""
+    import re
+
+    from test_vault_backends import BINARIES
+    from test_vault_secrets_api import server as provisioned
+    for backend in sorted(BINARIES):
+        class Request:
+            param = backend
+        making = provisioned.__wrapped__ if hasattr(provisioned, '__wrapped__') else provisioned._get_wrapped_function()
+        steps = making(Request, tmp_path_factory)
+        own = next(steps)
+        (tmp_path / backend).mkdir()
+        try:
+            async with api(own, tmp_path / backend) as a:
+                a.access.grant('alice', 'secret/qg/', ['read'], approval='reads', created_by='test')
+                body = {'names': ['secret/qg/api#token']}
+                await a.call('get', body)
+                (entry,) = _held(a)
+                _decide(a, entry['id'])
+                assert (await a.call('status', body)).status_code == 200       # logs in: a token is held
+                own.api('PUT', 'sys/seal', {})
+                assert (await a.call('get', body)).json() == {'error': 'sealed'}
+                assert _states(a) == {entry['id']: 'approved'}
+                key = re.search(r'Unseal Key: (\S+)', (own.directory / 'server.log').read_text()).group(1)
+                own.api('PUT', 'sys/unseal', {'key': key}, token=None)
+                for _ in range(50):
+                    got = (await a.call('get', body)).json()
+                    if 'names' in got:
+                        break
+                    assert _states(a) == {entry['id']: 'approved'}
+                    await asyncio.sleep(0.1)
+                assert got['names'] == {'secret/qg/api#token': {'outcome': 'ok', 'value': 'qg-api-value'}}
+                assert _states(a) == {entry['id']: 'released'}
+        finally:
+            steps.close()
+            own.stop()
+
+
+async def test_a_write_refused_for_its_fields_does_not_use_up_an_approval(server, tmp_path):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['write'], approval='writes', created_by='test')
+        made = server.api('POST', 'secret/data/qg/two-fields', {'data': {'token': 'one', 'user': 'two'}})
+        body = {'name': 'secret/qg/two-fields#token', 'value': VALUE, 'cas': made['data']['version']}
+        await a.call('set', body)
+        (entry,) = _held(a)
+        _decide(a, entry['id'])
+        assert (await a.call('set', body)).json() == {'error': 'invalid'}
+        assert _states(a) == {entry['id']: 'approved'}
+
+
+async def test_one_approval_still_releases_once_when_used_concurrently(server, tmp_path):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['read'], approval='reads', created_by='test')
+        body = {'names': ['secret/qg/api#token']}
+        await a.call('get', body)
+        (entry,) = _held(a)
+        _decide(a, entry['id'])
+        results = await asyncio.gather(*(a.call('get', body) for _ in range(6)))
+        outcomes = [r.json()['names']['secret/qg/api#token']['outcome'] for r in results]
+        assert sorted(outcomes) == ['approval_required'] * 5 + ['ok']

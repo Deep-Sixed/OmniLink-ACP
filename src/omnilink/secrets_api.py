@@ -32,7 +32,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import vault
 from .vault import _CONTROL, MAX_VALUE, PROJECT, VaultError
@@ -77,6 +77,20 @@ class Location:
     @property
     def text(self) -> str:
         return f"{self.full}#{self.field}"
+
+
+class Prepared(NamedTuple):
+    """One name of a request after the grant and approval checks."""
+    name: str
+    location: Location | None       # None: the name is not mapped, or not a name
+    refused: str | None = None      # the outcome that refuses it, or None
+    approval: str | None = None     # the approved entry it needs, not yet released
+
+    @property
+    def audited(self) -> str | None:
+        """What a refusal's audit record names: the secret's checked path. Never the
+        name as sent when it is not one, which could be anything, a value included."""
+        return self.location.text if self.location is not None else None
 
 
 def parse_path(value: object, *, field_required: bool = True) -> Location:
@@ -256,16 +270,33 @@ class Secrets:
         if entries and not self.approvals.release(entries):
             raise SecretsError("approval_required")
 
+    async def _reachable(self, identity) -> None:
+        """The backend answers this principal now (it can sign in, and the backend is not
+        sealed). Asked just before an approval is released: a release is final, so an
+        outage must be found before it, not by the operation after it. Changes nothing."""
+        try:
+            response = await self._client(identity).call("GET", "/v1/auth/token/lookup-self")
+        except VaultError as exc:
+            raise SecretsError("sealed" if exc.reason == "sealed" else "unavailable") from None
+        if response.status_code != 200:
+            raise SecretsError("unavailable")
+
+    async def _spend(self, identity, approval: str | None) -> None:
+        """Release the approval this operation needs, if any: the last step before it."""
+        if approval is not None:
+            await self._reachable(identity)
+            await asyncio.to_thread(self._release, [approval])
+
     # -- the operations ----------------------------------------------------------------------------------------
 
     async def _prepare(self, principal: str, names: object, operation: str, *, cas: int | None = None,
-                       mac: str | None = None) -> list[tuple[str, Any, str | None]]:
-        """Each name: (name, its Location or a refusal, the approved entry it needs or None)."""
+                       mac: str | None = None) -> list[Prepared]:
         if not isinstance(names, list) or not 0 < len(names) <= MAX_NAMES or len(set(map(str, names))) != len(names):
             raise SecretsError("invalid")
         await asyncio.to_thread(self._admitted, principal)
-        prepared: list[tuple[str, Any, str | None]] = []
+        prepared: list[Prepared] = []
         for name in names:
+            location = None
             try:
                 location = await asyncio.to_thread(self.resolve, name)
                 grant = await asyncio.to_thread(self.grant, principal, operation, location.full)
@@ -275,9 +306,9 @@ class Secrets:
                 if self._needs_approval(grant, operation):
                     entry = await asyncio.to_thread(self._approval, principal, operation, location.text,
                                                     cas=cas, mac=mac)
-                prepared.append((name, location, entry))
+                prepared.append(Prepared(name, location, approval=entry))
             except SecretsError as exc:
-                prepared.append((name, exc.outcome, None))
+                prepared.append(Prepared(name, location, exc.outcome))
         return prepared
 
     def _filter_list_entries(self, principal: str, prefix: str, keys: list[Any]) -> list[str]:
@@ -314,32 +345,34 @@ class Secrets:
         logged, or audited. Under a grant that needs approval for reads, ``status`` needs
         a current approval but does not use it up: that is left for the ``get``."""
         prepared = await self._prepare(principal, names, "read")
-        if strict and any(not isinstance(loc, Location) for _, loc, _ in prepared):
-            prepared = [(n, loc if not isinstance(loc, Location) else "not_read", None) for n, loc, _ in prepared]
+        if strict and any(p.refused for p in prepared):
+            prepared = [p if p.refused else Prepared(p.name, p.location, "not_read") for p in prepared]
         identity = await asyncio.to_thread(self._admitted, principal)
-        allowed = [(n, loc) for n, loc, _ in prepared if isinstance(loc, Location)]
+        allowed = [p for p in prepared if not p.refused]
         await asyncio.to_thread(self._limit, principal, "read", len(allowed)) if allowed else None
-        entries = [e for _, loc, e in prepared if isinstance(loc, Location) and e is not None]
-        if not values:
-            pass                                                       # nothing is released
-        elif strict:
-            try:
-                await asyncio.to_thread(self._release, entries)        # all the batch's approvals, or none
-            except SecretsError:
-                prepared = [(n, "approval_required" if e else "not_read", None) for n, _, e in prepared]
-        else:
-            released = []
-            for n, loc, e in prepared:
-                if e is not None and not await asyncio.to_thread(self.approvals.release, [e]):
-                    loc, e = "approval_required", None
-                released.append((n, loc, e))
-            prepared = released
+        entries = [p.approval for p in allowed if p.approval is not None]
+        if values and entries:                                         # a presence check releases nothing
+            await self._reachable(identity)
+            if strict:
+                try:
+                    await asyncio.to_thread(self._release, entries)    # all the batch's approvals, or none
+                except SecretsError:
+                    prepared = [Prepared(p.name, p.location, "approval_required" if p.approval else "not_read")
+                                for p in prepared]
+            else:
+                released = []
+                for p in prepared:
+                    if p.approval is not None and not await asyncio.to_thread(self.approvals.release, [p.approval]):
+                        p = Prepared(p.name, p.location, "approval_required")
+                    released.append(p)
+                prepared = released
         client = self._client(identity)
         result: dict[str, dict] = {}
-        for name, loc, approval in prepared:
-            if not isinstance(loc, Location):
-                result[name] = {"outcome": loc}
-                await self._audit("vault.secret_read", principal, None, loc)
+        for p in prepared:
+            name, loc, approval = p.name, p.location, p.approval
+            if p.refused:
+                result[name] = {"outcome": p.refused}
+                await self._audit("vault.secret_read", principal, p.audited, p.refused)
                 continue
             try:
                 response = await client.call("GET", f"/v1/secret/data/{loc.project}/{loc.path}")
@@ -372,7 +405,7 @@ class Secrets:
                 await self._audit("vault.secret_listed", principal, prefix.rstrip("/"), "approval_required")
                 raise
         await asyncio.to_thread(self._limit, principal, "read", 1)
-        await asyncio.to_thread(self._release, [approval] if approval else [])
+        await self._spend(identity, approval)
         project, below = prefix.split("/", 2)[1], prefix.split("/", 2)[2]
         try:
             response = await self._client(identity).call("LIST", f"/v1/secret/metadata/{project}/{below}")
@@ -390,12 +423,14 @@ class Secrets:
 
     async def meta(self, principal: str, name: object) -> dict:
         """Versions and times, never the value (``list`` permission)."""
-        ((_, loc, approval),) = await self._prepare(principal, [name], "list")
-        if not isinstance(loc, Location):
-            raise SecretsError(loc)
+        (p,) = await self._prepare(principal, [name], "list")
+        if p.refused:
+            await self._audit("vault.secret_meta", principal, p.audited, p.refused)
+            raise SecretsError(p.refused)
+        loc, approval = p.location, p.approval
         identity = await asyncio.to_thread(self._admitted, principal)
         await asyncio.to_thread(self._limit, principal, "read", 1)
-        await asyncio.to_thread(self._release, [approval] if approval else [])
+        await self._spend(identity, approval)
         try:
             response = await self._client(identity).call("GET", f"/v1/secret/metadata/{loc.project}/{loc.path}")
         except VaultError as exc:
@@ -420,22 +455,24 @@ class Secrets:
                 or isinstance(cas, bool) or not isinstance(cas, int) or cas < 0:
             raise SecretsError("invalid")
         mac = await asyncio.to_thread(self.approvals.mac, value)      # binds a held write to its value
-        ((_, loc, approval),) = await self._prepare(principal, [name], "write", cas=cas, mac=mac)
+        (p,) = await self._prepare(principal, [name], "write", cas=cas, mac=mac)
         del mac
-        if not isinstance(loc, Location):
-            await self._audit("vault.secret_written", principal, None, loc)
-            raise SecretsError(loc)
+        if p.refused:
+            await self._audit("vault.secret_written", principal, p.audited, p.refused)
+            raise SecretsError(p.refused)
+        loc, approval = p.location, p.approval
         identity = await asyncio.to_thread(self._admitted, principal)
         await asyncio.to_thread(self._limit, principal, "write", 1)
-        await asyncio.to_thread(self._release, [approval] if approval else [])
         client = self._client(identity)
         try:
             if cas > 0:
                 current = await client.call("GET", f"/v1/secret/data/{loc.project}/{loc.path}")
                 fields = ((current.json().get("data") or {}).get("data") or {}) if current.status_code == 200 else {}
                 if current.status_code == 200 and set(fields) != {loc.field}:
+                    await self._audit("vault.secret_written", principal, loc.text, "invalid")
                     raise SecretsError("invalid")       # another or more fields: manage on the CLI as owner
                 del fields
+            await self._spend(identity, approval)
             response = await client.call("POST", f"/v1/secret/data/{loc.project}/{loc.path}",
                                          body={"options": {"cas": cas}, "data": {loc.field: value}})
         except VaultError as exc:
@@ -456,13 +493,14 @@ class Secrets:
 
     async def delete(self, principal: str, name: object) -> dict:
         """Soft delete of the current version (recoverable by the owner)."""
-        ((_, loc, approval),) = await self._prepare(principal, [name], "delete")
-        if not isinstance(loc, Location):
-            await self._audit("vault.secret_deleted", principal, None, loc)
-            raise SecretsError(loc)
+        (p,) = await self._prepare(principal, [name], "delete")
+        if p.refused:
+            await self._audit("vault.secret_deleted", principal, p.audited, p.refused)
+            raise SecretsError(p.refused)
+        loc, approval = p.location, p.approval
         identity = await asyncio.to_thread(self._admitted, principal)
         await asyncio.to_thread(self._limit, principal, "write", 1)
-        await asyncio.to_thread(self._release, [approval] if approval else [])
+        await self._spend(identity, approval)
         try:
             response = await self._client(identity).call("DELETE", f"/v1/secret/data/{loc.project}/{loc.path}")
         except VaultError as exc:
