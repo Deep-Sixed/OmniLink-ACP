@@ -121,7 +121,7 @@ async def test_reads_approval_and_strict_batches(server, tmp_path):
         _decide(a, held[('read', names[0])]['id'])
         got = (await a.call('get', {'names': names, 'strict': True})).json()['names']
         assert got == {names[0]: {'outcome': 'not_read'}, names[1]: {'outcome': 'approval_required'}}
-        assert a.secrets.approvals.approved('alice', 'read', names[0]) is not None
+        assert a.secrets.approvals.approved('alice', 'read', names[0], route='private') is not None
         # Both approved: the batch is read once, and both are released.
         _decide(a, held[('read', names[1])]['id'])
         got = (await a.call('get', {'names': names, 'strict': True})).json()['names']
@@ -340,11 +340,11 @@ def test_a_restored_database_expires_writes_bound_under_the_lost_key(tmp_path, c
             again.decide(pending, 'approve', '0' * 64, admin_id='root')
         # The new key binds the value differently; the write is held anew and can be approved.
         new = again.mac(VALUE)
-        assert new != old and again.approved('alice', 'write', 'secret/qg/a#token', cas=0, mac=new) is None
+        assert new != old and again.approved('alice', 'write', 'secret/qg/a#token', route='private', cas=0, mac=new) is None
         entry = again.hold('alice', 'write', 'secret/qg/a#token', cas=0, mac=new, interface='api', route='private')
         review = next(e['review'] for e in again.pending() if e['id'] == entry)
         again.decide(entry, 'approve', review, admin_id='root')
-        assert again.approved('alice', 'write', 'secret/qg/a#token', cas=0, mac=new) == entry
+        assert again.approved('alice', 'write', 'secret/qg/a#token', route='private', cas=0, mac=new) == entry
         # With the key present nothing more is expired.
         assert Approvals(restored, None).pending() == [e for e in again.pending()]
         assert restored.query_one('SELECT state FROM vault_held WHERE id = ?', (entry,))['state'] == 'approved'
@@ -494,3 +494,67 @@ def test_only_old_temporary_key_files_are_removed(tmp_path, capsys):
         assert not old.exists() and recent.exists()                       # another start's file is left alone
     finally:
         store.close()
+
+
+@contextlib.contextmanager
+def _on(route):
+    """As a request that came by this route (the MCP front sets it from the credential)."""
+    from omnilink.secrets_api import _INTERFACE, _ROUTE
+    tokens = _ROUTE.set(route), _INTERFACE.set('mcp-public' if route == 'public' else 'mcp')
+    try:
+        yield
+    finally:
+        _ROUTE.reset(tokens[0])
+        _INTERFACE.reset(tokens[1])
+
+
+@pytest.mark.parametrize('asked, other', [('private', 'public'), ('public', 'private')])
+async def test_an_approval_is_released_only_on_the_route_it_was_asked_on(server, tmp_path, asked, other):  # noqa: F811
+    name = 'secret/qg/api#token'
+
+    async def get(a, route):
+        with _on(route):
+            return (await a.secrets.read('alice', [name], values=True))[name]
+
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['read'], approval='reads', public_route=True, created_by='test')
+        assert await get(a, asked) == {'outcome': 'approval_required'}
+        (entry,) = _held(a)
+        assert entry['route'] == asked
+        _decide(a, entry['id'])
+        # The same principal and operation by the other route: held as a request of its own.
+        assert await get(a, other) == {'outcome': 'approval_required'}
+        (second,) = _held(a)
+        assert second['route'] == other and second['id'] != entry['id']
+        # The approval is still there for the route it was given to, once.
+        assert await get(a, asked) == {'outcome': 'ok', 'value': 'qg-api-value'}
+        assert await get(a, asked) == {'outcome': 'approval_required'}
+        # Pending on both routes: two entries, each approved for itself.
+        assert {e['route'] for e in _held(a)} == {'private', 'public'}
+
+
+async def test_the_review_token_covers_the_route(server, tmp_path):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['read'], approval='reads', created_by='test')
+        await a.call('get', {'names': ['secret/qg/api#token']})
+        row = dict(a.runtime.store.query_one('SELECT * FROM vault_held'))
+        assert review_token(row) != review_token({**row, 'route': 'public'})
+
+
+@pytest.mark.parametrize('strict', [False, True])
+async def test_a_presence_check_does_not_use_up_an_approval(server, tmp_path, strict):  # noqa: F811
+    name = 'secret/qg/api#token'
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['read'], approval='reads', created_by='test')
+        # Not approved yet: a presence check is held like the read.
+        assert (await a.call('status', {'names': [name]})).json()['names'][name] == {'outcome': 'approval_required'}
+        (entry,) = _held(a)
+        _decide(a, entry['id'])
+        for _ in range(3):
+            assert (await a.call('status', {'names': [name]})).json()['names'][name] == {'outcome': 'ok'}
+        assert (await a.secrets.read('alice', [name], values=False, strict=strict))[name] == {'outcome': 'ok'}
+        read = {'names': [name], 'strict': strict}
+        assert (await a.call('get', read)).json()['names'][name] == {'outcome': 'ok', 'value': 'qg-api-value'}
+        # Used by the read: now both are held again.
+        assert (await a.call('get', read)).json()['names'][name] == {'outcome': 'approval_required'}
+        assert (await a.call('status', {'names': [name]})).json()['names'][name] == {'outcome': 'approval_required'}

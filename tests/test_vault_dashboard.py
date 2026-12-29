@@ -305,10 +305,10 @@ async def test_held_vault_operations_are_approved_or_denied_on_the_approvals_pag
         assert mac not in await c.page.content()
         await c.page.click(f'{held} [data-action="approve"]')
         await c.page.wait_for_selector(held, state='detached')
-        assert approvals.approved('alice', 'write', 'secret/qg/api#token', cas=3, mac=mac) == write
+        assert approvals.approved('alice', 'write', 'secret/qg/api#token', route='private', cas=3, mac=mac) == write
         await c.page.click(f'[data-held="{delete}"] [data-action="deny"]')
         await c.page.wait_for_selector(f'[data-held="{delete}"]', state='detached')
-        assert approvals.approved('alice', 'delete', 'secret/qg/old#token', cas=None, mac=None) is None
+        assert approvals.approved('alice', 'delete', 'secret/qg/old#token', route='public', cas=None, mac=None) is None
         assert 'No vault operation is held.' in await c.page.inner_text('#vault-held')
         assert not [m for m in c.messages if 'pageerror' in m]
 

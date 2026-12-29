@@ -122,7 +122,7 @@ async def test_held_operations_are_listed_and_decided_exactly_as_shown(backend, 
         assert done.status_code == 200 and done.json()['state'] == 'approved'
         again = await p.post('/vault/approvals/decide', body)
         assert again.status_code == 409
-        assert approvals.approved('alice', 'write', 'secret/qg/api#token', cas=1, mac=mac) == entry
+        assert approvals.approved('alice', 'write', 'secret/qg/api#token', route='private', cas=1, mac=mac) == entry
         decided = p.audit('vault.approval_decided')
         assert decided[-1]['admin_id'] == 'root' and decided[-1]['vault_approval'] == entry
         assert any(a.get('action') == 'vault.approval' for a in p.audit('admin.change'))
