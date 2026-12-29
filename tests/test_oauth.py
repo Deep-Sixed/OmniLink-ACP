@@ -324,11 +324,11 @@ async def test_registration_refuses_redirects_off_the_allowed_hosts(world, uri):
 
 async def test_a_refused_redirect_names_its_host_but_not_its_path(world, caplog):
     with caplog.at_level('WARNING', logger='omnilink.oauth'):
-        response = await register(world, redirect='https://Staging.Perplexity.ai/rest/cb?state=secret')
+        response = await register(world, redirect='https://Staging.Provider.example/rest/cb?state=secret')
     description = response.json()['error_description']
-    assert 'https://staging.perplexity.ai' in description and 'secret' not in description
+    assert 'https://staging.provider.example' in description and 'secret' not in description
     assert '/rest/cb' not in description
-    assert 'https://staging.perplexity.ai' in caplog.text and 'secret' not in caplog.text
+    assert 'https://staging.provider.example' in caplog.text and 'secret' not in caplog.text
 
 
 @pytest.mark.parametrize('uri', ['com.example.app:/cb?code=secret', 'com.example.app:secret',
@@ -356,7 +356,7 @@ async def test_an_exact_redirect_uri_allows_nothing_else_on_its_host(world, uri)
 
 
 async def test_a_client_with_several_redirects_is_refused_whole_naming_the_first_refused_host(world):
-    """As Perplexity registers: every redirect in its metadata, here one host not allowed."""
+    """As some providers register: every redirect in their metadata, here one host not allowed."""
     uris = ['https://client.example/cb', 'https://exact.example/rest/cb', 'https://staging.other.example/rest/cb',
             'https://testing.other.example/rest/cb']
     response = await register(world, redirect_uris=uris)
@@ -823,7 +823,7 @@ def test_set_admin_login_reads_the_passphrase_from_stdin_and_prints_the_seed_onc
     (['--oauth-port', '{free}', '--oauth-redirect-uri', 'https://client.example/cb#f'], 'https URI'),
     (['--oauth-port', '{free}', '--oauth-redirect-uri', 'https://localhost/cb'], 'https URI'),
     (['--oauth-port', '{free}', '--oauth-redirect-uri', 'client.example/cb'], 'https URI'),
-    (['--oauth-port', '{free}', '--oauth-client-metadata-host', 'https://www.perplexity.ai'], 'DNS host name'),
+    (['--oauth-port', '{free}', '--oauth-client-metadata-host', 'https://www.provider.example'], 'DNS host name'),
 ])
 def test_the_cli_validates_the_oauth_options(tmp_path, args, message):
     # The administrator listener takes the port after the data port: a "free" port that

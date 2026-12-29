@@ -20,14 +20,16 @@ from test_oauth import (PASS, REDIRECT, World, _code_from, consent, exchange, li
 HOST = 'docs.example'
 URL = f'https://{HOST}/.well-known/mcp-client.json'
 SCOPE = 'mcp a2a rest'
-# Perplexity's document as fetched on 2026-12-17, the shape this is for.
-PERPLEXITY = {
-    'client_id': 'https://www.perplexity.ai/.well-known/mcp-client.json', 'client_name': 'Perplexity',
-    'client_uri': 'https://www.perplexity.ai',
-    'logo_uri': 'https://r2cdn.perplexity.ai/Perplexity%20Logos/perplexity-logo-black-256.svg',
+# A provider's published document: one client, callbacks on its production, enterprise,
+# staging and testing hosts under two domains.
+PROVIDER = {
+    'client_id': 'https://www.provider.example/.well-known/mcp-client.json', 'client_name': 'Provider',
+    'client_uri': 'https://www.provider.example',
+    'logo_uri': 'https://cdn.provider.example/logo%20black.svg',
     'redirect_uris': [f'https://{h}/rest/connections/oauth_callback' for h in (
-        'www.perplexity.ai', 'www.perplexity.com', 'enterprise.perplexity.ai', 'enterprise.perplexity.com',
-        'staging.perplexity.ai', 'staging.perplexity.com', 'testing.perplexity.ai', 'testing.perplexity.com')],
+        'www.provider.example', 'www.provider.example.net', 'enterprise.provider.example',
+        'enterprise.provider.example.net', 'staging.provider.example', 'staging.provider.example.net',
+        'testing.provider.example', 'testing.provider.example.net')],
     'grant_types': ['authorization_code', 'refresh_token'], 'response_types': ['code'],
     'token_endpoint_auth_method': 'none'}
 
@@ -61,10 +63,10 @@ def test_only_https_urls_with_a_path_on_a_listed_host_are_metadata_documents(url
     assert is_metadata_url(url, ()) is False                 # off unless hosts are listed
 
 
-def test_perplexitys_document_is_accepted_with_all_its_redirects():
-    metadata = validate(PERPLEXITY['client_id'], json.dumps(PERPLEXITY).encode(), SCOPE)
-    assert metadata['redirect_uris'] == PERPLEXITY['redirect_uris']
-    assert metadata['client_name'] == 'Perplexity' and metadata['scope'] == SCOPE
+def test_a_providers_document_is_accepted_with_all_its_redirects():
+    metadata = validate(PROVIDER['client_id'], json.dumps(PROVIDER).encode(), SCOPE)
+    assert metadata['redirect_uris'] == PROVIDER['redirect_uris']
+    assert metadata['client_name'] == 'Provider' and metadata['scope'] == SCOPE
     assert metadata['token_endpoint_auth_method'] == 'none'
 
 
