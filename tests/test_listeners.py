@@ -6,6 +6,7 @@ header deadline, or make the log grow without bound; clients that send their req
 promptly are served throughout."""
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import resource
@@ -233,13 +234,19 @@ def test_the_cli_survives_a_half_sent_flood_on_every_listener(tmp_path):
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 8192), hard))
     setup = Setup(tmp_path)
     setup.write(setup.config())
-    port, admin_port, oauth_port = free_port(), free_port(), free_port()
+    port, admin_port, oauth_port, secrets_port = (free_port() for _ in range(4))
+    # The secrets API needs a vault file; nothing here reaches the backend it names.
+    vault_file = tmp_path / 'vault.json'
+    vault_file.write_text(json.dumps({'vault': {
+        'address': 'https://127.0.0.1:1', 'ca_file': str(tmp_path / 'ca.pem'),
+        'approle': {'role_id_file': str(tmp_path / 'role'), 'secret_id_file': str(tmp_path / 'secret')}}}))
     log = tmp_path / 'gateway.log'
     limit = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
     env = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
     with open(log, 'wb') as out:
         gateway = subprocess.Popen([sys.executable, '-m', 'omnilink.cli', '--config', str(setup.path), '--port',
-                                    str(port), '--admin-port', str(admin_port), '--oauth-port', str(oauth_port)],
+                                    str(port), '--admin-port', str(admin_port), '--oauth-port', str(oauth_port),
+                                    '--secrets-port', str(secrets_port), '--vault', str(vault_file)],
                                    stdout=out, stderr=subprocess.STDOUT, preexec_fn=limit, env=env)
     try:
         with httpx.Client(trust_env=False, timeout=5) as http:
@@ -256,15 +263,17 @@ def test_the_cli_survives_a_half_sent_flood_on_every_listener(tmp_path):
                 get = lambda url: httpx.get(url, trust_env=False, timeout=5).status_code
                 return (get(f'http://127.0.0.1:{port}/healthz'),
                         get(f'http://127.0.0.1:{admin_port}/api/v1/whoami'),
-                        get(f'http://127.0.0.1:{oauth_port}/.well-known/oauth-authorization-server'))
-            assert serving() == (200, 401, 200)
-            for target in (port, admin_port, oauth_port):
+                        get(f'http://127.0.0.1:{oauth_port}/.well-known/oauth-authorization-server'),
+                        httpx.post(f'http://127.0.0.1:{secrets_port}/api/v1/secrets/whoami', json={},
+                                   trust_env=False, timeout=5).status_code)
+            assert serving() == (200, 401, 200, 401)
+            for target in (port, admin_port, oauth_port, secrets_port):
                 held = []
                 for _ in range(1200):
                     s = socket.create_connection(('127.0.0.1', target), timeout=5)
                     s.sendall(HALF)
                     held.append(s)
-                assert serving() == (200, 401, 200)
+                assert serving() == (200, 401, 200, 401)
                 assert len(os.listdir(f'/proc/{gateway.pid}/fd')) < 1000
                 time.sleep(11)                                  # past the 10 s header deadline
                 for s in held:
@@ -272,7 +281,7 @@ def test_the_cli_survives_a_half_sent_flood_on_every_listener(tmp_path):
                     with contextlib.suppress(BlockingIOError, OSError):
                         assert s.recv(1) == b''                 # closed by the gateway
                     s.close()
-                assert serving() == (200, 401, 200)
+                assert serving() == (200, 401, 200, 401)
         text = log.read_text(errors='ignore')
         assert 'Too many open files' not in text
         assert log.stat().st_size < 200_000
