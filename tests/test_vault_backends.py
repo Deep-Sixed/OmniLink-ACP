@@ -112,7 +112,7 @@ class Server:
         self.api('POST', 'sys/auth/approle-omnilink', {'type': 'approle'})
         self.api('POST', 'auth/approle-omnilink/role/omnilink', {
             'token_policies': ['omnilink-runtime'], 'token_ttl': '15m', 'token_max_ttl': '1h',
-            'secret_id_ttl': '2160h', 'secret_id_num_uses': 0})        # as vault_admin.py sets it
+            'secret_id_ttl': admin.SECRET_ID_TTL, 'secret_id_num_uses': 0})        # as vault_admin.py sets it
         self.api('POST', 'auth/approle-omnilink/role/brief', {
             'token_policies': ['omnilink-runtime'], 'token_ttl': '62s', 'token_max_ttl': '62s'})
         self.write('upstreams/qg/shared', {'token': VALUE})

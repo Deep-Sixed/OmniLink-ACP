@@ -38,6 +38,12 @@ RESERVED = {'omnilink', 'human', 'secret', 'sys', 'auth', 'identity', 'canary'}
 # Lockout of the two owner userpass mounts (design: owner login, phase 2 gate).
 LOCKOUT = {'lockout_threshold': '5', 'lockout_duration': '15m', 'lockout_counter_reset': '15m'}
 
+# How long an AppRole login (its secret_id) is valid: 32 days, the default max_lease_ttl of
+# both backends. A mount or system limit below it wins silently, so check_lifetime asks the
+# backend what it really gives. Not the tokens a login returns: those last minutes.
+SECRET_ID_TTL = '768h'
+SECRET_ID_SECONDS = 768 * 3600
+
 
 # ---------------------------------------------------------------------------- policies
 
@@ -253,6 +259,28 @@ def add_project(c: Client, name: str) -> None:
     regenerate_manager(c)
 
 
+def check_lifetime(c: Client, mount: str, role: str) -> int:
+    """How long a secret_id of this role is really valid, in seconds: one is issued, its
+    recorded expiry is read, and it is destroyed. It is never shown. Says so when it is not
+    SECRET_ID_TTL."""
+    from datetime import datetime
+    base = f'auth/{mount}/role/{role}/secret-id'
+    accessor = {'secret_id_accessor': _data(c.ok('POST', base, {}, f'{role}: test login'))['secret_id_accessor']}
+    try:
+        found = _data(c.ok('POST', f'{base}-accessor/lookup', accessor, f'{role}: test login expiry'))
+    finally:
+        c.ok('POST', f'{base}-accessor/destroy', accessor, f'{role}: remove the test login')
+    created, expires = (datetime.fromisoformat(re.sub(r'\.\d+', '', found[k]).replace('Z', '+00:00'))
+                        for k in ('creation_time', 'expiration_time'))
+    seconds = round((expires - created).total_seconds())
+    if abs(seconds - SECRET_ID_SECONDS) > 60:
+        print(f'  WARNING: logins of {role} on {mount}/ last {seconds / 86400:.1f} days, not '
+              f'{SECRET_ID_SECONDS // 86400}: a max_lease_ttl of the backend or the mount is lower')
+    else:
+        print(f'  logins of {role} on {mount}/ last {SECRET_ID_SECONDS // 86400} days (confirmed by the backend)')
+    return seconds
+
+
 def add_principal(c: Client, kind: str, ident: str) -> None:
     if kind not in ('agents', 'services') or not PRINCIPAL_RE.match(ident):
         raise SystemExit('usage: add-principal agents|services ID (lower-case letters, digits, hyphens)')
@@ -260,7 +288,7 @@ def add_principal(c: Client, kind: str, ident: str) -> None:
     accessor = ensure_auth(c, mount, 'approle')
     c.ok('POST', f'auth/{mount}/role/{ident}', {
         'token_policies': ['default'], 'token_ttl': '15m', 'token_max_ttl': '1h',
-        'secret_id_ttl': '2160h', 'secret_id_num_uses': 0, 'token_type': 'service'}, f'role {ident}')
+        'secret_id_ttl': SECRET_ID_TTL, 'secret_id_num_uses': 0, 'token_type': 'service'}, f'role {ident}')
     role_id = _data(c.ok('GET', f'auth/{mount}/role/{ident}/role-id'))['role_id']
     entity_name = f'principal-{ident}'
     if c.exists(f'identity/entity/name/{entity_name}'):
@@ -285,6 +313,7 @@ def add_principal(c: Client, kind: str, ident: str) -> None:
     print('  token_policies = [default]: projects are granted only through g-* group membership,')
     print('  and only to this marked principal alias (a non-principal in a g-* group gets nothing)')
     print('  secret_id: issued in phase 5 for the OmniLink gateway; not created here')
+    check_lifetime(c, mount, ident)
 
 
 def configure_phase2(c: Client) -> None:
@@ -333,16 +362,19 @@ def configure_phase2(c: Client) -> None:
     ensure_auth(c, 'approle-omnilink', 'approle')
     c.ok('POST', 'auth/approle-omnilink/role/omnilink', {
         'token_policies': ['omnilink-runtime'], 'token_ttl': '15m', 'token_max_ttl': '1h',
-        'secret_id_ttl': '2160h', 'secret_id_num_uses': 0})
+        'secret_id_ttl': SECRET_ID_TTL, 'secret_id_num_uses': 0})
     print('role omnilink on approle-omnilink/ (gateway runtime: read omnilink/data/*)')
+    check_lifetime(c, 'approle-omnilink', 'omnilink')
     for mount in ('approle-agents', 'approle-services'):
         ensure_auth(c, mount, 'approle')
     ensure_auth(c, 'approle-snapshot', 'approle')
     c.ok('POST', 'auth/approle-snapshot/role/snapshot', {
-        'token_policies': ['snapshot'], 'token_ttl': '5m', 'token_max_ttl': '10m', 'secret_id_ttl': '2160h'})
+        'token_policies': ['snapshot'], 'token_ttl': '5m', 'token_max_ttl': '10m', 'secret_id_ttl': SECRET_ID_TTL})
     ensure_auth(c, 'approle-monitor', 'approle')
     c.ok('POST', 'auth/approle-monitor/role/monitor', {
-        'token_policies': ['monitor'], 'token_ttl': '5m', 'token_max_ttl': '10m', 'secret_id_ttl': '2160h'})
+        'token_policies': ['monitor'], 'token_ttl': '5m', 'token_max_ttl': '10m', 'secret_id_ttl': SECRET_ID_TTL})
+    for role in ('snapshot', 'monitor'):
+        check_lifetime(c, f'approle-{role}', role)
     print('roles snapshot and monitor created; their secret_ids are issued at install time (README)')
 
 
