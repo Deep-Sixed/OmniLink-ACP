@@ -316,15 +316,18 @@ async def test_what_is_owed_is_kept_in_a_private_file_only_while_owed(server, tm
             clock[0] = expires - 2 * DAY
             await start().check()
             assert said() == 2 and path.stat().st_mode & 0o777 == 0o600
-            held = json.loads(path.read_text())
+            held = json.loads(path.read_text())['warnings']
             assert held['principal:alice'] == [vault_expiry._iso(expires), 3] and set(held) == {'gateway', 'principal:alice'}
             clock[0] = expires - DAY / 2                            # a further step, after a restart
             await start().check()
             await start().check()
-            assert said() == 3 and json.loads(path.read_text())['principal:alice'][1] == 1
+            assert said() == 3 and json.loads(path.read_text())['warnings']['principal:alice'][1] == 1
             # Damaged, a link, or readable by others: not trusted, and nothing fails.
             text = path.read_text()
-            for damage in ('{', '[]', '{"principal:alice": 1}', '{"principal:alice": ["x", "y"]}', '[' * 100_000):
+            for damage in ('{', '[]', '{"principal:alice": 1}', '{"principal:alice": ["x", "y"]}', '[' * 100_000,
+                           '{"warnings": 1, "sha256": 1}', _sealed([]), _sealed({'principal:alice': 3}),
+                           _sealed({'principal:alice': ['soon', 3]}), _sealed({'principal:alice': [3, 3]}),
+                           _sealed({'principal:alice': [vault_expiry._iso(expires), 1, 1]})):
                 path.write_text(damage)
                 assert start()._owed.get('alice') is None
             path.write_text(text)
@@ -339,6 +342,87 @@ async def test_what_is_owed_is_kept_in_a_private_file_only_while_owed(server, tm
         await start().check()
         assert said() == 3 and not path.exists()
         assert [d['vault_reason'] for p, d in a.audit(KIND) if p == 'alice'] == ['days_14', 'days_1']
+
+
+def _sealed(warnings):
+    """A pending-warning file as OmniLink writes one, its checksum right for what it holds."""
+    import hashlib
+    text = json.dumps(warnings, sort_keys=True)
+    return json.dumps({'warnings': warnings, 'sha256': hashlib.sha256(text.encode()).hexdigest()})
+
+
+@pytest.mark.parametrize('damaged, checksum', [
+    *((value, 'kept') for value in (True, False, 1, 3, 0, 3.0)),        # a number OmniLink might have written too
+    *((value, 'made right') for value in (True, False, 3.0, 1.0, '3', None, [3], -1, 2))])
+async def test_a_damaged_step_never_hides_a_warning(server, tmp_path, caplog, damaged, checksum):  # noqa: F811
+    """A record owed for the 7-day step is damaged, and the 3-day step is reached. The
+    warning must be given, and the audit log must not say so without it."""
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        start = lambda: Logins(a.runtime, wall=lambda: clock[0])
+        path = tmp_path / 'gateway.db.credentials' / 'vault-login-warnings.json'
+        said = lambda: [m for m in _warnings(caplog) if "'alice'" in m]
+        logins = start()
+        await logins.check()
+        expires = logins._found['alice'].expires
+        clock[0] = expires - 6 * DAY
+        with _audit_down(a.runtime):
+            await logins.check()
+        held = json.loads(path.read_text())
+        assert len(said()) == 1 and held['warnings']['principal:alice'][1] == 7
+        held['warnings']['principal:alice'][1] = damaged
+        path.write_text(json.dumps(held) if checksum == 'kept' else _sealed(held['warnings']))
+        clock[0] = expires - 2 * DAY
+        await start().check()
+        assert len(said()) == 2 and 'within 3 days' in said()[-1]
+        await start().check()
+        assert len(said()) == 2 and not path.exists()
+        assert [d['vault_reason'] for p, d in a.audit(KIND) if p == 'alice'] == ['days_3']
+
+
+@pytest.mark.parametrize('change', ['no expiry', 'removed'])
+async def test_what_is_owed_for_a_login_that_is_gone_is_dropped(server, tmp_path, caplog, change):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        start = lambda: Logins(a.runtime, wall=lambda: clock[0])
+        path = tmp_path / 'gateway.db.credentials' / 'vault-login-warnings.json'
+        held = lambda: json.loads(path.read_text())['warnings'] if path.exists() else {}
+        logins = start()
+        await logins.check()
+        clock[0] = logins._found['alice'].expires - 2 * DAY
+        mount, role_id, _ = server.logins['alice']
+        ttl = f'auth/{mount}/role/claude-code/secret-id-ttl'
+        with _audit_down(a.runtime):
+            await logins.check()
+            assert 'principal:alice' in held()
+            if change == 'removed':
+                a.access.remove_identity('alice')
+            else:
+                # The mount's limit would apply to a role without one: a login of its own, for good.
+                server.api('DELETE', ttl)
+                server.api('POST', f'sys/auth/{mount}/tune', {'max_lease_ttl': '768h'})
+                try:
+                    issued = server.api('POST', f'auth/{mount}/role/claude-code/secret-id')['data']['secret_id']
+                finally:
+                    server.api('POST', ttl, {'secret_id_ttl': '768h'})
+                a.access.set_identity('alice', mount, role_id, issued, set_by='test')
+                # Not known yet, because the backend does not answer: kept, whoever asks.
+                with pytest.MonkeyPatch.context() as patch:
+                    async def refuse(self, method, path, **_):
+                        raise vault.VaultError('unavailable')
+                    patch.setattr(vault.VaultClient, '_request', refuse)
+                    await logins.check()
+                    await start().check()
+                assert 'principal:alice' in held()
+            await logins.check()
+            assert 'principal:alice' not in held()                  # also while the audit log refuses
+            if change == 'no expiry':
+                assert _by(logins)['alice']['state'] == 'no_expiry'
+        for _ in range(2):
+            await start().check()
+        assert not path.exists()                                    # the gateway's own was recorded
+        assert [p for p, _ in a.audit(KIND)] == [None]
+        assert len([m for m in _warnings(caplog) if "'alice'" in m]) == 1
 
 
 async def test_a_file_that_cannot_be_written_is_said_and_only_a_restart_repeats(server, tmp_path, monkeypatch, caplog):  # noqa: F811

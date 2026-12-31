@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -207,6 +208,9 @@ class Logins:
             found[login.principal] = now
             # At once, so that one slow login does not hold back what is known of the others.
             self._found[login.principal] = now
+            if now.state == "no_expiry":
+                # Known, not merely unanswered: what was owed was for a login since replaced.
+                await asyncio.to_thread(self._owed.drop, login.principal)
             if now.expires is not None and not login.suspended:
                 try:
                     recorded = await asyncio.to_thread(self._warn, login, now.expires) and recorded
@@ -214,6 +218,7 @@ class Logins:
                     self._trouble(f"a vault login's warnings could not be read ({type(exc).__name__}); tried again")
                     recorded = False
         self._found = found
+        await asyncio.to_thread(self._owed.keep, [login.principal for login in logins])
         if recorded:
             self._troubles.clear()
         return answered and recorded
@@ -313,7 +318,8 @@ class Logins:
 
     def summary(self) -> dict | None:
         """For the status strip, which every role sees: the soonest expiry and how many
-        logins need attention or are unknown. Never whose. None: no vault."""
+        logins need attention or are unknown. Not whose; the audit events, which every role can
+        read too, do name the principal. None: no vault."""
         logins = self.view()
         if not logins:
             return None
@@ -331,8 +337,11 @@ class _Owed:
     """The warnings said that the audit log does not have yet, by login: ``(expiry, step)``. In
     a ``0600`` file of this user beside the database, not in it, because what stops the
     audit log may stop the whole database. It exists only while something is owed, and
-    holds client names, times and steps, nothing of a login. A file that cannot be read as
-    that counts as empty."""
+    holds client names, times and steps, nothing of a login.
+
+    An entry silences a warning, so a file that is not exactly as it was written, by its
+    checksum and by the form of every entry, counts as empty: a damaged one may repeat a
+    warning, and never hides one."""
 
     NAME = "vault-login-warnings.json"
     MAX = 1 << 20
@@ -361,12 +370,27 @@ class _Owed:
                 if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_size > self.MAX \
                         or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
                     return {}
-                found = json.load(handle)
-        except (OSError, ValueError, RecursionError):
+                document = json.load(handle)
+            found = document["warnings"]
+            if document["sha256"] != self._checksum(found):
+                return {}
+        except (OSError, ValueError, RecursionError, LookupError, TypeError):
             return {}
-        return {k: (v[0], v[1]) for k, v in found.items()
-                if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and v[1] in (0, *STEPS)} \
-            if isinstance(found, dict) else {}
+        if not isinstance(found, dict) or not all(map(self._written, found.values())):
+            return {}
+        return {k: (v[0], v[1]) for k, v in found.items()}
+
+    @staticmethod
+    def _checksum(warnings: object) -> str:
+        return hashlib.sha256(json.dumps(warnings, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _written(entry: object) -> bool:
+        """``[expiry, step]`` as ``put`` writes it. The step by its type too: to Python, true
+        and 1.0 equal 1, and a wrong 1 hides every warning before the last day."""
+        return isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str) \
+            and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", entry[0]) is not None \
+            and type(entry[1]) is int and entry[1] in (0, *STEPS)
 
     def get(self, principal: str | None) -> tuple[str, int] | None:
         return self._all().get(self._key(principal))
@@ -384,11 +408,23 @@ class _Owed:
             with contextlib.suppress(Exception):
                 self._save()
 
+    def keep(self, principals: list[str | None]) -> None:
+        """Drop what is owed for a login that is no longer stored, and try again a change
+        that could not be written."""
+        keys = {self._key(p) for p in principals}
+        gone = [k for k in self._all() if k not in keys]
+        for key in gone:
+            del self._all()[key]
+        if gone or self._unsaved:
+            with contextlib.suppress(Exception):
+                self._save()
+
     def _save(self) -> None:
         self._unsaved = True
         if self._held:
             self._files._ready()
-            self._files.write(self._path, json.dumps(self._held, sort_keys=True))
+            self._files.write(self._path, json.dumps(
+                {"warnings": self._held, "sha256": self._checksum(self._held)}, sort_keys=True))
         else:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(self._path)

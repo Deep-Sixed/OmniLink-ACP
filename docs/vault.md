@@ -467,6 +467,10 @@ OmniLink checks every hour when each login expires. The dashboard's Health page 
 with 14, 7, 3 and 1 day left a warning goes to the gateway's log, the audit log and the
 dashboard's status strip. Nothing is sent by email, so look at one of them.
 
+Every dashboard role sees in the strip how many days are left, without a name; the Health
+page's list is for administrators. The Audit page, which every role can read, does name the
+client and the expiry in its warning events, as it names the client in other events.
+
 If the page says Unknown and that OmniLink may not look a login up, it was set up before this
 check existed. Run `vault_admin configure-phase2` again for the gateway's login, and
 `vault_admin add-principal` again for each agent's. Existing logins stay valid.
