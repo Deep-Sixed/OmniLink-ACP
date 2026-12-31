@@ -1,10 +1,14 @@
-"""OmniLink Vault: the expiry warnings when OmniLink's clock is set back (vault_expiry).
+"""OmniLink Vault: the expiry warnings when the clock they go by is set back (vault_expiry).
 
 A warning that was said and is still owed to the audit log belongs to one login and one
 expiry. It must outlive a clock that is set back before the record is written: said once,
 and recorded once as the step that was said, whatever the clock shows meanwhile. Against
 OpenBao and HashiCorp Vault in development mode (tests/test_vault_secrets_api.py). Expiry
-times are the backend's own; only OmniLink's clock is moved.
+times are the backend's own; only the clock put into ``Logins`` is moved.
+
+That clock stands for the one the warnings go by. It was OmniLink's wall clock when these
+tests were written, and is the backend's since: OmniLink's own takes no part any more, and
+tests/test_vault_expiry_time.py shows that with no clock put in.
 """
 import asyncio
 import json

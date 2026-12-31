@@ -11,6 +11,13 @@ and 1 day left. It never issues, replaces or revokes a login.
   (a backend set up earlier) the expiry is unknown, and nothing else changes.
 - **Apart from everything else.** A check has its own connection and token. It never uses
   or drops the token real calls use, and its failure never makes them back off.
+- **By the backend's clock.** The time left is the backend's ``expiration_time`` less the
+  backend's own time, read from the answers to that sign-in and lookup (their ``Date``).
+  OmniLink's wall clock takes no part, so setting it forward or back changes nothing.
+  Between checks, and while the backend does not answer, the last reading is run on by
+  OmniLink's steady clock, for a day at most. With no time that can be trusted, the time
+  left is unknown and no warning is made up. A backend whose own clock is wrong is
+  believed: it is the clock that ends the login.
 - **Once per warning.** Each step is logged and audited once for one login and expiry. The
   audit log is the memory, so a restart does not repeat it. Until the
   audit log has a record it is kept in a file beside the database, which a restart reads.
@@ -33,6 +40,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+import httpx
+
 from . import vault
 from .vault import _SEGMENT, VaultConfig, VaultError, _secret_file
 
@@ -45,8 +54,16 @@ INTERVAL = 3600.0               # between checks
 RETRY = 300.0                   # sooner, after the backend was sealed or unreachable
 #: ``ok`` (the expiry is known), ``no_expiry``, or why this check did not learn it.
 STATES = ("ok", "no_expiry", "pending", "no_permission", "refused", "sealed", "unavailable", "unreadable",
-          "suspended")
+          "suspended", "no_time")
 KIND = "vault.login_expiring"
+#: How long the last reading of the backend's time is run on by OmniLink's steady clock.
+FRESH = float(DAY)
+#: The backend gives its time to the second, so it may read a little before the time at
+#: which it made the login.
+EARLY = 5.0
+#: A backend may still accept a login a little after its expiry (HashiCorp Vault 2.2.2 was
+#: seen to, for most of a minute). A time further past it is not the clock that ends the login.
+LATE = 300.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,12 +85,92 @@ class Found:
     expires: float | None = None        # epoch seconds, from the last check that learned it
     checked: float | None = None        # when it was learned
     file: tuple | None = None           # which file it was learned for, so a replaced one is not mistaken for it
+    at: float | None = None             # the backend's time at the last check that could trust it
+    steady: float | None = None         # and OmniLink's steady clock at that moment
+
+
+@dataclasses.dataclass(frozen=True)
+class Seen:
+    """What one check learned: the expiry, and the backend's time or why it is not trusted."""
+    expires: float | None
+    at: float | None = None
+    steady: float | None = None
+    why: str | None = None
 
 
 class _Failed(Exception):
     def __init__(self, state: str):
         super().__init__(state)
         self.state = state
+
+
+class _NoTime(Exception):
+    """The backend's time cannot be trusted. ``why`` is one word, and nothing of the answer."""
+    def __init__(self, why: str):
+        super().__init__(why)
+        self.why = why
+
+
+def _steady() -> float:
+    """Seconds on a clock that nothing sets: it only runs, also while the machine sleeps
+    where the system can tell."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+
+_HTTP_DATE = re.compile(r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+                        r" ([0-9]{4}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT")
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _http_date(text: str) -> float:
+    """An HTTP ``Date`` in the one form a server may send (RFC 9110, 5.6.7), exactly: a
+    real time, in GMT, with the weekday that day has. Anything else is not guessed at."""
+    found = _HTTP_DATE.fullmatch(text)
+    if found is None:
+        raise _NoTime("malformed")
+    weekday, day, month, year, hour, minute, second = found.groups()
+    try:
+        when = datetime(int(year), _MONTHS.index(month) + 1, int(day), int(hour), int(minute), int(second),
+                        tzinfo=timezone.utc)
+    except ValueError:
+        raise _NoTime("malformed") from None
+    if _DAYS[when.weekday()] != weekday:
+        raise _NoTime("malformed")
+    return when.timestamp()
+
+
+def _answered_at(response: httpx.Response) -> float:
+    """The backend's time on one answer. Only from the backend itself: an answer that came
+    through a proxy or from a cache carries a time that may be another machine's, or old."""
+    if "via" in response.headers or "age" in response.headers:
+        raise _NoTime("intermediary")
+    dates = response.headers.get_list("date")
+    if not dates:
+        raise _NoTime("missing")
+    if len(dates) > 1:
+        raise _NoTime("repeated")
+    return _http_date(dates[0])
+
+
+def _backend_time(first: httpx.Response, second: httpx.Response, elapsed: float, data: dict,
+                  expires: float) -> float:
+    """The backend's time as of the lookup, if the sign-in and the lookup agree on it and
+    it can be the clock that made this login and will end it. Raises _NoTime."""
+    began, at = _answered_at(first), _answered_at(second)
+    # Two readings of one clock, each to the second, no further apart than the time they took.
+    if not 0 <= at - began <= elapsed + 1:
+        raise _NoTime("inconsistent")
+    try:
+        created = _epoch(data.get("creation_time"))
+    except _Failed:
+        created = None
+    if created is None or at < created - EARLY or at > expires + LATE:
+        raise _NoTime("incompatible")
+    return at
 
 
 def _iso(epoch: float) -> str:
@@ -95,9 +192,10 @@ def _epoch(value: object) -> float | None:
     return when.timestamp()
 
 
-async def look_up(config: VaultConfig) -> float | None:
-    """When this login expires, or None if it does not. One sign-in and one lookup, on a
-    connection of their own, within one deadline. Raises _Failed with a state."""
+async def look_up(config: VaultConfig) -> Seen:
+    """When this login expires (None: it does not), and the backend's time as it said so.
+    One sign-in and one lookup, on a connection of their own, within one deadline: the time
+    is read from those two answers, and no other call is made. Raises _Failed with a state."""
     try:
         role_id = _secret_file(config.role_id_file)
         secret_id = _secret_file(config.secret_id_file)
@@ -105,8 +203,9 @@ async def look_up(config: VaultConfig) -> float | None:
     except OSError:                         # the login's files, or the pinned CA
         raise _Failed("unreadable") from None
 
-    async def run() -> float | None:
-        response = await client._request("POST", f"/v1/auth/{config.approle_mount}/login",
+    async def run() -> Seen:
+        began = _steady()
+        first = response = await client._request("POST", f"/v1/auth/{config.approle_mount}/login",
                                          body={"role_id": role_id, "secret_id": secret_id})
         if response.status_code == 503:
             raise _Failed("sealed")
@@ -130,10 +229,18 @@ async def look_up(config: VaultConfig) -> float | None:
             raise _Failed("sealed")
         if response.status_code != 200:
             raise _Failed("unavailable")
+        ended = _steady()
         try:
-            return _epoch(response.json()["data"]["expiration_time"])
+            data = response.json()["data"]
+            expires = _epoch(data["expiration_time"])
         except (ValueError, KeyError, TypeError):
             raise _Failed("unavailable") from None
+        if expires is None:
+            return Seen(None)
+        try:
+            return Seen(expires, _backend_time(first, response, ended - began, data, expires), ended)
+        except _NoTime as exc:
+            return Seen(expires, why=exc.why)
 
     try:
         return await asyncio.wait_for(run(), config.timeout_seconds)
@@ -154,8 +261,9 @@ def step(days_left: float) -> int | None:
 class Logins:
     """What is known of every stored login's expiry, for one runtime."""
 
-    def __init__(self, runtime: Any, *, wall: Callable[[], float] = time.time):
+    def __init__(self, runtime: Any, *, wall: Callable[[], float] | None = None):
         self.runtime = runtime
+        #: For tests only: a clock that stands in for the backend's. The gateway sets none.
         self._wall = wall
         self._found: dict[str | None, Found] = {}
         #: What the audit log is known to hold, and what it still lacks.
@@ -186,9 +294,9 @@ class Logins:
 
     async def check(self) -> bool:
         """Check every login once, one at a time, and warn where a step is reached.
-        Whether nothing is left to try again soon: the backend answered for all of them,
-        and every warning is recorded."""
-        answered = recorded = True
+        Whether nothing is left to try again soon: the backend answered for all of them
+        with a time that can be trusted, and every warning is recorded."""
+        answered = recorded = timed = True
         logins = await asyncio.to_thread(self.stored)
         found: dict[str | None, Found] = {}
         for login in logins:
@@ -199,8 +307,24 @@ class Logins:
                 now = dataclasses.replace(before, state="suspended", file=file)
             else:
                 try:
-                    expires = await look_up(login.config)
-                    now = Found("ok" if expires is not None else "no_expiry", expires, self._wall(), file)
+                    seen = await look_up(login.config)
+                    if seen.at is not None:
+                        at, steady = seen.at, seen.steady
+                    else:                                   # the last reading for the same login, while it is fresh
+                        at, steady = before.at, before.steady
+                    if self._wall is not None:
+                        checked = self._wall()
+                    else:
+                        checked = seen.at if seen.at is not None else before.checked
+                    if seen.expires is None:
+                        now = Found("no_expiry", None, checked, file, at, steady)
+                    elif seen.at is None and self._wall is None:
+                        now = Found("no_time", seen.expires, checked, file, at, steady)
+                        timed = False
+                        self._trouble(f"how long the vault login for {login.who} has left is unknown: the backend's"
+                                      f" time could not be read ({seen.why}); tried again")
+                    else:
+                        now = Found("ok", seen.expires, checked, file, at, steady)
                 except _Failed as exc:
                     # What was learned earlier for the same login still holds.
                     now = dataclasses.replace(before, state=exc.state, file=file)
@@ -213,17 +337,28 @@ class Logins:
                 await asyncio.to_thread(self._owed.drop, login.principal)
             if now.expires is not None and not login.suspended:
                 try:
-                    recorded = await asyncio.to_thread(self._warn, login, now.expires) and recorded
+                    recorded = await asyncio.to_thread(self._warn, login, now.expires, self._now(now)) and recorded
                 except Exception as exc:                    # the memory cannot be read: the other logins go on
                     self._trouble(f"a vault login's warnings could not be read ({type(exc).__name__}); tried again")
                     recorded = False
         self._found = found
         await asyncio.to_thread(self._owed.keep, [login.principal for login in logins])
-        if recorded:
+        if recorded and timed:
             self._troubles.clear()
-        return answered and recorded
+        return answered and recorded and timed
 
-    def _warn(self, login: Login, expires: float) -> bool:
+    def _now(self, found: Found) -> float | None:
+        """The time to measure this login's expiry against: the backend's, as last read for
+        it and run on by the steady clock. None once that reading is a day old, or if
+        there is none: OmniLink's own wall clock is never used in its place."""
+        if self._wall is not None:
+            return self._wall()
+        if found.at is None or found.steady is None:
+            return None
+        age = _steady() - found.steady
+        return found.at + age if 0 <= age <= FRESH else None
+
+    def _warn(self, login: Login, expires: float, now: float | None) -> bool:
         """Say that a step is reached, once, and record it in the audit log. Whether nothing
         is left to record.
 
@@ -234,12 +369,20 @@ class Logins:
 
         A clock set back undoes none of it. While a step is owed for this login and this
         expiry, a clock that shows an earlier step, or none, is not followed: the step that
-        was said is the one recorded, and it is neither dropped nor said again."""
+        was said is the one recorded, and it is neither dropped nor said again.
+
+        Without a time (``now`` is None) nothing new is said, and nothing is dropped: what
+        is owed for this login and this expiry is still recorded, as it needs no clock."""
         who, stamp = login.principal, _iso(expires)
-        reached = step((expires - self._wall()) / DAY)
         owed = self._owed.get(who)
-        if owed is not None and owed[0] == stamp and (reached is None or owed[1] < reached):
-            reached = owed[1]                               # the clock was set back: what was said is still owed
+        if now is None:
+            if owed is None or owed[0] != stamp:
+                return True
+            reached = owed[1]
+        else:
+            reached = step((expires - now) / DAY)
+            if owed is not None and owed[0] == stamp and (reached is None or owed[1] < reached):
+                reached = owed[1]                           # the clock was set back: what was said is still owed
         if reached is None:
             self._owed.drop(who)                            # for a login since replaced, if any
             return True
@@ -309,12 +452,13 @@ class Logins:
 
     def view(self) -> list[dict]:
         """Each login, for the Health page: whose, its state, expiry and days left. No
-        network I/O: what the last check learned."""
-        now = self._wall()
+        network I/O: what the last check learned. The days left are by the same time the
+        warnings go by, and are not given without it."""
         shown = []
         for login in self.stored():
             found = self._found.get(login.principal, Found("pending"))
-            left = None if found.expires is None else (found.expires - now) / DAY
+            now = None if found.expires is None else self._now(found)
+            left = None if now is None else (found.expires - now) / DAY
             shown.append({
                 "principal": login.principal, "kind": login.kind, "state": found.state,
                 "expires_at": None if found.expires is None else _iso(found.expires),
@@ -337,7 +481,7 @@ class Logins:
                 "expired": sum(e["warning"] == 0 for e in active),
                 "warnings": sum(e["warning"] is not None for e in active),
                 "refused": sum(e["state"] == "refused" for e in active),
-                "unknown": sum(e["expires_at"] is None and e["state"] != "no_expiry" for e in active)}
+                "unknown": sum(e["days_left"] is None and e["state"] != "no_expiry" for e in active)}
 
 
 class _Owed:
