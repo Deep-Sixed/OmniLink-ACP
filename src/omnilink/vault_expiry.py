@@ -230,9 +230,16 @@ class Logins:
         It was said if the audit log has it, or if it is owed: a record is kept in a file until
         the audit log has it, tried again at each check. So neither a
         restart before that nor one while the audit log still refuses repeats a warning.
-        Only the furthest step is owed: it covers the earlier ones."""
+        Only the furthest step is owed: it covers the earlier ones.
+
+        A clock set back undoes none of it. While a step is owed for this login and this
+        expiry, a clock that shows an earlier step, or none, is not followed: the step that
+        was said is the one recorded, and it is neither dropped nor said again."""
         who, stamp = login.principal, _iso(expires)
         reached = step((expires - self._wall()) / DAY)
+        owed = self._owed.get(who)
+        if owed is not None and owed[0] == stamp and (reached is None or owed[1] < reached):
+            reached = owed[1]                               # the clock was set back: what was said is still owed
         if reached is None:
             self._owed.drop(who)                            # for a login since replaced, if any
             return True
