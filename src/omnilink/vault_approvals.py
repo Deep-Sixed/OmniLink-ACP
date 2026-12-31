@@ -5,7 +5,9 @@ A held operation is recorded once, in the database (``vault_held``), so it survi
 restart. The owner approves it "exactly as shown" (its review token) or denies it. The
 same principal then repeats the same operation and it is released once. Every other
 check (identity, suspension, the kill switch, the grant, the limit, the backend) still
-applies at release.
+applies at release, and the backend is asked whether it answers just before it, so an
+outage leaves the approval for a retry. A release is final: if the backend fails after
+it, whether the operation ran may be unknown, so it is not given back.
 
 Never a value here. A write is bound to ``value_mac``: an HMAC-SHA256 of its value under
 a key in OmniLink's own 0600 file beside the database. The MAC is never shown, returned

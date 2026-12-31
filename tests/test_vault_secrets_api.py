@@ -436,3 +436,39 @@ async def test_list_filters_entries_denied_by_narrower_grants(tmp_path):
         assert listed == ['secret/qg/public', 'secret/qg/ok/']
     finally:
         store.close()
+
+
+async def test_a_refusal_is_audited_with_the_secret_it_concerned(server, tmp_path):
+    """A mapped name or a full path is recorded as its path. A name that is neither is
+    not recorded: it is whatever the caller sent, which could be a value."""
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['read'], created_by='test')
+        a.access.name('OTHER_API', 'secret/other/api#token')
+        last = lambda kind: {k: v for k, v in a.audit(kind)[-1][1].items() if k != 'vault_interface'}
+        denied = {'vault_reason': 'not_allowed', 'vault_path': 'secret/other/api#token'}
+        for name in ('OTHER_API', 'secret/other/api#token'):
+            await a.call('get', {'names': [name]})
+            assert last('vault.secret_read') == denied
+            await a.call('set', {'name': name, 'value': VALUE, 'cas': 0})
+            assert last('vault.secret_written') == denied
+            await a.call('delete', {'name': name})
+            assert last('vault.secret_deleted') == denied
+            await a.call('meta', {'name': name})
+            assert last('vault.secret_meta') == denied
+        # A strict batch: the name that was not read because of another is recorded too.
+        await a.call('get', {'names': ['secret/qg/api#token', 'OTHER_API'], 'strict': True})
+        assert [d.get('vault_path') for _, d in a.audit('vault.secret_read')[-2:]] == \
+            ['secret/qg/api#token', 'secret/other/api#token']
+        assert [d['vault_reason'] for _, d in a.audit('vault.secret_read')[-2:]] == ['not_read', 'not_allowed']
+        for name, reason in (('PASTED_BY_MISTAKE', 'not_mapped'), ('pasted-by-mistake', 'invalid')):
+            await a.call('get', {'names': [name]})
+            assert last('vault.secret_read') == {'vault_reason': reason}
+            await a.call('meta', {'name': name})
+            assert last('vault.secret_meta') == {'vault_reason': reason}
+        text = json.dumps([dict(e) for e in a.runtime.registry.audit.events()])
+        assert 'pasted' not in text.lower() and VALUE not in text
+        # A write refused for the secret's other fields.
+        made = server.api('POST', 'secret/data/qg/pair', {'data': {'token': 'one', 'user': 'two'}})
+        a.access.grant('alice', 'secret/qg/', ['write'], created_by='test')
+        await a.call('set', {'name': 'secret/qg/pair#token', 'value': VALUE, 'cas': made['data']['version']})
+        assert last('vault.secret_written') == {'vault_reason': 'invalid', 'vault_path': 'secret/qg/pair#token'}

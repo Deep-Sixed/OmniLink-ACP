@@ -361,3 +361,19 @@ async def test_a_held_write_says_so_and_runs_once_approved(server, tmp_path):  #
             with pytest.raises(ToolError):
                 await c.call_tool('omnilink_vault_set', args)        # released once
         assert VALUE not in json.dumps([dict(e) for e in b.runtime.registry.audit.events()])
+
+
+async def test_status_says_when_a_secret_waits_for_the_owner(server, tmp_path):  # noqa: F811
+    async with both(server, tmp_path) as b:
+        b.access.grant('alice', 'secret/qg/', ['read'], created_by='test')
+        b.access.grant('alice', 'secret/qg/db/', ['read'], approval='reads', created_by='test')
+        wanted = {'names': ['QG_API', 'secret/qg/db/main', 'secret/other/api#token']}
+        async with b.local() as c:
+            status = await c.call_tool('omnilink_vault_status', wanted)
+            assert status.structured_content == {'names': {
+                'QG_API': 'present', 'secret/qg/db/main': 'approval_required', 'secret/other/api#token': 'not_allowed'}}
+            approvals = shared(b.runtime).approvals
+            (entry,) = approvals.pending()
+            approvals.decide(entry['id'], 'approve', entry['review'], admin_id='root')
+            status = await c.call_tool('omnilink_vault_status', wanted)
+            assert status.structured_content['names']['secret/qg/db/main'] == 'present'
