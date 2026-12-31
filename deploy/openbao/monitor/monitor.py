@@ -143,7 +143,7 @@ def full(c: va.Client) -> None:
             if expected and sorted(members) != sorted(expected.get(g, [])):
                 problem(f'group {g} members {sorted(members)} differ from the expected {sorted(expected.get(g, []))}')
         for n in policies:
-            if n in ('root', 'default', 'admin'):
+            if n in ('root', 'admin'):
                 continue
             problems.extend(va.lint(n, va._data(m.ok('GET', f'sys/policies/acl/{n}')).get('policy', '')))
     except SystemExit as exc:

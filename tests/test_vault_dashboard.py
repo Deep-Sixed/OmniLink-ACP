@@ -358,9 +358,14 @@ async def test_the_health_page_and_strip_show_when_stored_logins_expire(backend,
         assert await c.page.locator('#health-vault-logins').count() == 0        # nothing needs attention
         await logins.check()
         expires = logins._found[None].expires
-        for left, text, warning, strip in ((20.5, '20 days left', 'null', None), (6.5, '6 days left', '7', '6 days left'),
-                                           (0.5, 'less than a day left', '1', 'less than a day left'),
-                                           (-1, 'Expired', '0', 'Expired')):
+        # The page and the strip mark a login alike, also exactly on a step.
+        for left, text, warning, strip, mark in (
+                (20.5, '20 days left', 'null', None, 'held'), (14, '14 days left', '14', '14 days left', 'needs'),
+                (7, '7 days left', '7', '7 days left', 'needs'), (6.5, '6 days left', '7', '6 days left', 'needs'),
+                (3.5, '3 days left', '7', '3 days left', 'needs'), (3, '3 days left', '3', '3 days left', 'stale'),
+                (2.5, '2 days left', '3', '2 days left', 'stale'), (1, '1 day left', '1', '1 day left', 'stale'),
+                (0.5, 'less than a day left', '1', 'less than a day left', 'stale'),
+                (-1, 'Expired', '0', 'Expired', 'stale')):
             clock[0] = expires - left * DAY
             await c.page.reload()
             await c.sign_in(c.setup.tokens['admin'])
@@ -368,8 +373,10 @@ async def test_the_health_page_and_strip_show_when_stored_logins_expire(backend,
             shown = await c.page.inner_text(row)
             assert text in shown and logins.view()[0]['expires_at'][:10] in shown
             assert await c.page.get_attribute(row, 'data-warning') == warning
+            assert await c.page.locator(f'{row} .g-{mark}').count() == 1
             if strip is None:
                 assert await c.page.locator('#health-vault-logins').count() == 0
             else:
                 assert await c.page.text_content('#health-vault-logins .value') == strip
+                assert await c.page.locator(f'#health-vault-logins .g-{mark}').count() == 1
         assert not [m for m in c.messages if 'pageerror' in m]

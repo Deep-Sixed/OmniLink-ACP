@@ -175,7 +175,7 @@ async def test_the_expiry_shown_is_the_backends_own(server, tmp_path):  # noqa: 
         assert shown[None]['expires_at'] == vault_expiry._iso(
             _real_expiry(server, 'approle-omnilink', 'omnilink', gateway))
         assert [shown[p]['kind'] for p in (None, 'alice', 'bob')] == ['gateway', 'agents', 'services']
-        assert logins.summary() == {'soonest_days': 31, 'expired': 0, 'warnings': 0, 'refused': 0, 'unknown': 0}
+        assert logins.summary() == {'soonest_days': 31, 'step': None, 'expired': 0, 'warnings': 0, 'refused': 0, 'unknown': 0}
 
 
 async def test_each_warning_is_given_once_also_after_a_restart(server, tmp_path, caplog):  # noqa: F811
@@ -234,6 +234,98 @@ async def test_after_a_long_stop_only_the_step_reached_is_said_and_a_new_login_s
         await logins.check()
         said = [m for m in _warnings(caplog) if "'alice'" in m]
         assert len(said) == 2 and 'within 14 days' in said[1]
+
+
+@contextlib.contextmanager
+def _audit_down(runtime):
+    """The database refuses the audit record; what the log holds can still be read."""
+    with runtime.store.transaction() as conn:
+        conn.execute(f"CREATE TRIGGER audit_down BEFORE INSERT ON audit_events WHEN NEW.kind = '{KIND}'"
+                     " BEGIN SELECT RAISE(ABORT, 'refused for a test'); END")
+    try:
+        yield
+    finally:
+        with runtime.store.transaction() as conn:
+            conn.execute('DROP TRIGGER audit_down')
+
+
+async def test_a_warning_the_audit_log_missed_is_recorded_once_it_recovers(server, tmp_path, caplog):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        start = lambda: Logins(a.runtime, wall=lambda: clock[0])
+        said = lambda: [m for m in _warnings(caplog) if "'alice'" in m]
+        recorded = lambda: [d['vault_reason'] for p, d in a.audit(KIND) if p == 'alice']
+        logins = start()
+        await logins.check()
+        expires = logins._found['alice'].expires
+        clock[0] = expires - 6 * DAY
+        with _audit_down(a.runtime):
+            for _ in range(3):
+                assert await logins.check() is False                # tried again sooner
+            assert len(said()) == 1 and recorded() == []
+            # That it could not be recorded is said once too, not at every check.
+            assert len([r for r in caplog.records if 'could not be audited' in r.getMessage()]) == 1
+        # Recovered: recorded, without being said again.
+        assert await logins.check() is True
+        assert len(said()) == 1 and recorded() == ['days_7']
+        await logins.check()
+        assert recorded() == ['days_7']
+        for _ in range(2):                                          # and so a restart does not repeat it
+            logins = start()
+            await logins.check()
+            assert len(said()) == 1 and recorded() == ['days_7']
+
+
+async def test_the_next_step_and_a_new_login_are_warned_of_after_a_missed_record(server, tmp_path, caplog):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        logins = Logins(a.runtime, wall=lambda: clock[0])
+        said = lambda: [m for m in _warnings(caplog) if "'alice'" in m]
+        recorded = lambda: [d['vault_reason'] for p, d in a.audit(KIND) if p == 'alice']
+        await logins.check()
+        expires = logins._found['alice'].expires
+        with _audit_down(a.runtime):
+            clock[0] = expires - 13 * DAY
+            await logins.check()
+            clock[0] = expires - 6 * DAY                            # a further step, still unrecorded
+            await logins.check()
+            assert len(said()) == 2 and recorded() == []
+        await logins.check()
+        assert len(said()) == 2 and recorded() == ['days_7']        # the step reached: it covers the earlier one
+        # Replaced while a record is owed: nothing is recorded for the old login.
+        with _audit_down(a.runtime):
+            clock[0] = expires - 2 * DAY
+            await logins.check()
+            assert len(said()) == 3
+        await asyncio.sleep(1.1)
+        mount, role_id, _ = server.logins['alice']
+        issued = server.api('POST', f'auth/{mount}/role/claude-code/secret-id')['data']['secret_id']
+        a.access.set_identity('alice', mount, role_id, issued, set_by='test')
+        clock[0] = expires - 20 * DAY
+        assert await logins.check() is True
+        assert len(said()) == 3 and recorded() == ['days_7']
+
+
+async def test_a_memory_that_cannot_be_read_holds_back_no_other_login(server, tmp_path, monkeypatch, caplog):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        clock = [0.0]
+        logins = Logins(a.runtime, wall=lambda: clock[0])
+        await logins.check()
+        clock[0] = max(f.expires for f in logins._found.values()) - 2 * DAY
+        real = Logins._last_warned
+
+        def last(self, principal):
+            if principal is None:
+                raise RuntimeError('database detail')
+            return real(self, principal)
+        with monkeypatch.context() as patch:
+            patch.setattr(Logins, '_last_warned', last)
+            assert await logins.check() is False
+            assert await logins.check() is False
+        assert len(_warnings(caplog)) == 2                          # alice and bob, once each
+        assert 'database detail' not in caplog.text
+        assert await logins.check() is True
+        assert len(_warnings(caplog)) == 3
 
 
 # -- what a check must not disturb --------------------------------------------------------------------------------
@@ -433,6 +525,6 @@ async def test_the_management_api_shows_logins_to_administrators_only(server, tm
             assert (await get('/vault/logins', viewer)).status_code == 403
             # Every role sees that something needs attention, not whose login it is.
             status = (await get('/vault/status', viewer)).json()['logins']
-            assert status == {'soonest_days': 2, 'expired': 0, 'warnings': 3, 'refused': 0, 'unknown': 0}
+            assert status == {'soonest_days': 2, 'step': 3, 'expired': 0, 'warnings': 3, 'refused': 0, 'unknown': 0}
         for detail in (d for _, d in a.audit(KIND)):
             assert all(AUDIT_EXPORT[k](v) for k, v in detail.items())       # shown on the audit page

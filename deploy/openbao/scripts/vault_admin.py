@@ -149,18 +149,27 @@ _ALLOWED_GLOBS = {'identity/group/name/g-*', 'identity/entity/name/principal-*',
                   'human/metadata/*'}
 
 
+# HashiCorp Vault ships this policy, and it cannot be deleted. Its own template is allowed;
+# the rest of it is checked as any policy, because it can be edited.
+_BUILT_IN = {'default-ceiling': {'agent-registry/registration/entity-id/{{identity.entity.id}}'}}
+
+
 def lint(name: str, text: str) -> list[str]:
     """Problems in a policy: a global wildcard path, or a project path outside a
-    project prefix. The administrator's own policy (`admin`) is exempt."""
+    project prefix. The administrator's own policy (`admin`) is exempt. `default` is the
+    product's, with wildcards of its own, but every login has it: only what reaches stored
+    logins is a problem there."""
     if name == 'admin':
         return []
     problems = []
     for path in re.findall(r'path\s+"([^"]+)"', text):
+        if path in _BUILT_IN.get(name, ()):
+            continue
         # The principal-only template (5c.0) is read as the segment it resolves to; any
         # other template is not allowed.
         path = re.sub(r'\{\{identity\.entity\.aliases\.auth_approle_[0-9a-f]{8}\.custom_metadata\.'
                       r'omnilink_(data|metadata|delete)\}\}', r'\1', path)
-        if '{{' in path:
+        if '{{' in path and name != 'default':
             problems.append(f'{name}: "{path}" uses a template other than the principal marker')
             continue
         # Stored logins: a policy may look up its own role's, and nothing else of any AppRole
@@ -173,6 +182,8 @@ def lint(name: str, text: str) -> list[str]:
             continue
         if re.match(r'auth/(approle|[^/]*[+*])', path):
             problems.append(f'{name}: "{path}" reaches AppRole logins or roles beyond looking up its own')
+            continue
+        if name == 'default':
             continue
         if name.startswith('login-'):
             problems.append(f'{name}: "{path}" is not the lookup of its own login')

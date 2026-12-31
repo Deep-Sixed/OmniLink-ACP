@@ -62,3 +62,53 @@ def test_a_lower_limit_is_reported_and_the_test_login_is_removed(configured, cap
     # No login of this role is left behind.
     status, _ = c.call('LIST', 'auth/approle-agents/role/short/secret-id')
     assert status == 404
+
+
+@pytest.fixture
+def monitor(configured, tmp_path, monkeypatch):
+    """monitor.py's full check against this backend, as its own AppRole: the problems it finds."""
+    import importlib.util
+    import pathlib
+    server, _ = configured
+    root = pathlib.Path(__file__).resolve().parents[1] / 'deploy/openbao'
+    spec = importlib.util.spec_from_file_location('monitor_full_for_tests', root / 'monitor/monitor.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    base = 'auth/approle-monitor/role/monitor'
+    for name, value in (('ROLE_ID', server.api('GET', f'{base}/role-id')['data']['role_id']),
+                        ('SECRET_ID', server.api('POST', f'{base}/secret-id')['data']['secret_id'])):
+        (tmp_path / name).write_text(value)
+        monkeypatch.setenv(f'MONITOR_{name}_FILE', str(tmp_path / name))
+    for name, value in (('BAO_ADDR', f'https://{SERVER_NAME}:{server.tls_port}'), ('BAO_CACERT', str(server.ca.file)),
+                        ('BAO_CONNECT', '127.0.0.1'), ('BAO_SERVER_CERT', str(tmp_path / 'none'))):
+        monkeypatch.setenv(name, value)
+
+    def run():
+        module.problems.clear()
+        module.full(module.client())
+        return list(module.problems)
+    return run
+
+
+def test_the_monitor_finds_no_problem_in_a_backend_as_it_is_set_up(configured, monitor):
+    """Including the policies the product itself ships, whichever they are."""
+    va.add_project(configured[1], 'web')
+    assert monitor() == []
+
+
+@pytest.mark.parametrize('name', ['default', 'default-ceiling', 'login-agents-demo', 'omnilink-runtime'])
+def test_the_monitor_reports_a_policy_in_place_widened_to_the_logins(configured, monitor, name):
+    """The product's own policies too: they can be edited, and every login has ``default``."""
+    server, _ = configured
+    if name not in server.api('LIST', 'sys/policies/acl')['data']['keys']:
+        assert name == 'default-ceiling' and server.backend == 'openbao'        # HashiCorp Vault's only
+        return
+    was = server.api('GET', f'sys/policies/acl/{name}')['data']['policy']
+    server.api('PUT', f'sys/policies/acl/{name}', {
+        'policy': was + '\npath "auth/approle-agents/role/demo/secret-id" { capabilities = ["update"] }\n'})
+    try:
+        (found,) = monitor()
+        assert found.startswith(f'{name}: "auth/approle-agents/role/demo/secret-id"')
+    finally:
+        server.api('PUT', f'sys/policies/acl/{name}', {'policy': was})
+    assert monitor() == []

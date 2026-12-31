@@ -726,7 +726,12 @@
     const l = status && status.logins;
     if (!l || !(l.warnings || l.refused)) return null;
     const label = l.expired ? 'Expired' : l.refused ? 'Refused' : daysLeft(l.soonest_days);
-    return stripItem('health-vault-logins', 'Vault logins', label, l.expired || l.refused || l.soonest_days < 3 ? 'stale' : 'needs');
+    return stripItem('health-vault-logins', 'Vault logins', label, loginMark(l.step, l.refused > 0));
+  }
+
+  // How a login is marked, by the warning step it has reached: the same here and on the Health page.
+  function loginMark(step, refused) {
+    return refused || (step !== null && step <= 3) ? 'stale' : step === null ? 'held' : 'needs';
   }
 
   function daysLeft(days) {
@@ -2561,8 +2566,8 @@
       el('div', {id: 'vault-logins'}, table(['Login', 'Kind', 'Expires', 'Left', 'Last check'], logins.map((l) => {
         const left = l.expires_at === null ? (l.state === 'no_expiry' ? 'Does not expire' : 'Unknown')
           : l.warning === 0 ? 'Expired' : daysLeft(l.days_left);
-        const mark = l.warning === 0 || l.state === 'refused' ? 'stale' : l.expires_at === null && l.state !== 'no_expiry' ? 'off'
-          : l.warning === null ? 'held' : l.warning <= 3 ? 'stale' : 'needs';
+        const mark = l.expires_at === null && l.state !== 'no_expiry' && l.state !== 'refused' ? 'off'
+          : loginMark(l.warning, l.state === 'refused');
         return el('tr', {'data-login': l.principal === null ? 'gateway' : `principal:${l.principal}`, 'data-warning': String(l.warning)},
           el('td', {class: 'strong', text: l.principal === null ? 'The gateway' : l.principal}), el('td', {text: l.kind}),
           el('td', {class: 'mono', text: l.expires_at === null ? '—' : `${l.expires_at.slice(0, 16).replace('T', ' ')} UTC`}), stateCell(mark, left),

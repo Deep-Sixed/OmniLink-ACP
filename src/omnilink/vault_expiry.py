@@ -12,7 +12,8 @@ and 1 day left. It never issues, replaces or revokes a login.
 - **Apart from everything else.** A check has its own connection and token. It never uses
   or drops the token real calls use, and its failure never makes them back off.
 - **Once per warning.** Each step is logged and audited once for one login and expiry. The
-  audit log is the memory, so a restart does not repeat it.
+  audit log is the memory, so a restart does not repeat it. A record the audit log refuses
+  is written once it recovers. (Only a restart while it still refuses can repeat a warning.)
 - **Nothing sensitive.** No ``secret_id``, ``role_id``, accessor, token or backend error
   body is kept, logged, audited or returned: only whose login it is, a state and a time.
 """
@@ -154,6 +155,9 @@ class Logins:
         self._wall = wall
         self._found: dict[str | None, Found] = {}
         self._warned: dict[str | None, tuple[str, int]] = {}
+        #: Warnings said that the audit log has not taken yet.
+        self._owed: dict[str | None, tuple[str, int]] = {}
+        self._troubles: set[str] = set()
 
     def stored(self) -> list[Login]:
         """The gateway's login, then each principal's. A suspended principal's is listed
@@ -178,8 +182,9 @@ class Logins:
 
     async def check(self) -> bool:
         """Check every login once, one at a time, and warn where a step is reached.
-        Whether the backend answered for all of them."""
-        answered = True
+        Whether nothing is left to try again soon: the backend answered for all of them,
+        and every warning is recorded."""
+        answered = recorded = True
         logins = await asyncio.to_thread(self.stored)
         found: dict[str | None, Found] = {}
         for login in logins:
@@ -200,31 +205,55 @@ class Logins:
             # At once, so that one slow login does not hold back what is known of the others.
             self._found[login.principal] = now
             if now.expires is not None and not login.suspended:
-                await asyncio.to_thread(self._warn, login, now.expires)
+                try:
+                    recorded = await asyncio.to_thread(self._warn, login, now.expires) and recorded
+                except Exception as exc:                    # the memory cannot be read: the other logins go on
+                    self._trouble(f"a vault login's warnings could not be read ({type(exc).__name__}); tried again")
+                    recorded = False
         self._found = found
-        return answered
+        if recorded:
+            self._troubles.clear()
+        return answered and recorded
 
-    def _warn(self, login: Login, expires: float) -> None:
-        left = (expires - self._wall()) / DAY
-        reached = step(left)
+    def _warn(self, login: Login, expires: float) -> bool:
+        """Say that a step is reached, once, and record it. Whether nothing is left to record."""
+        reached, stamp = step((expires - self._wall()) / DAY), _iso(expires)
         if reached is None:
-            return
-        stamp = _iso(expires)
+            self._owed.pop(login.principal, None)
+            return True
         said = self._warned.get(login.principal) or self._last_warned(login.principal)
-        if said is not None and said[0] == stamp and said[1] <= reached:
-            self._warned[login.principal] = said
-            return
-        self._warned[login.principal] = (stamp, reached)
-        if reached == 0:
-            _log.warning("the vault login of %s expired on %s; replace it", login.who, stamp)
-        else:
-            _log.warning("the vault login of %s expires within %d day%s, on %s; replace it before then",
-                         login.who, reached, "" if reached == 1 else "s", stamp)
+        if said is None or said[0] != stamp or said[1] > reached:
+            if reached == 0:
+                _log.warning("the vault login of %s expired on %s; replace it", login.who, stamp)
+            else:
+                _log.warning("the vault login of %s expires within %d day%s, on %s; replace it before then",
+                             login.who, reached, "" if reached == 1 else "s", stamp)
+            said = self._owed[login.principal] = (stamp, reached)
+        self._warned[login.principal] = said
+        return self._record(login.principal, stamp)
+
+    def _record(self, principal: str | None, stamp: str) -> bool:
+        """Write the warning the audit log still lacks, if any. It is the memory a restart
+        relies on, so one it refused is owed, and tried again at each check until it is
+        written. Only the furthest step is owed: it covers the earlier ones."""
+        owed = self._owed.get(principal)
+        if owed is None or owed[0] != stamp:                # none, or for a login since replaced
+            self._owed.pop(principal, None)
+            return True
         try:
-            self.runtime.registry.audit.record(KIND, principal_id=login.principal, vault_reason=f"days_{reached}",
+            self.runtime.registry.audit.record(KIND, principal_id=principal, vault_reason=f"days_{owed[1]}",
                                                vault_expires=stamp)
-        except Exception as exc:            # the warning was logged; it is not worth stopping for
-            _log.warning("the vault login warning could not be audited (%s)", type(exc).__name__)
+        except Exception as exc:                            # said already; not worth stopping for
+            self._trouble(f"a vault login warning could not be audited ({type(exc).__name__}); it is tried again")
+            return False
+        del self._owed[principal]
+        return True
+
+    def _trouble(self, text: str) -> None:
+        """Log a trouble of the checks themselves once, until a check goes well."""
+        if text not in self._troubles:
+            self._troubles.add(text)
+            _log.warning("%s", text)
 
     def _last_warned(self, principal: str | None) -> tuple[str, int] | None:
         row = self.runtime.store.query_one(
@@ -246,7 +275,7 @@ class Logins:
             try:
                 answered = await self.check()
             except Exception as exc:
-                _log.warning("the vault logins could not be checked (%s)", type(exc).__name__)
+                self._trouble(f"the vault logins could not be checked ({type(exc).__name__}); tried again")
             await asyncio.sleep(INTERVAL if answered else RETRY)
 
     # -- showing -------------------------------------------------------------------------------------------------
@@ -276,6 +305,7 @@ class Logins:
         active = [e for e in logins if e["state"] != "suspended"]
         known = [e["days_left"] for e in active if e["days_left"] is not None]
         return {"soonest_days": min(known, default=None),
+                "step": min((e["warning"] for e in active if e["warning"] is not None), default=None),
                 "expired": sum(e["warning"] == 0 for e in active),
                 "warnings": sum(e["warning"] is not None for e in active),
                 "refused": sum(e["state"] == "refused" for e in active),
