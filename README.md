@@ -29,7 +29,7 @@ listening at the loopback address below and exposes a tool called `search`.
     {"id": "demo", "token_sha256": "<replace with 64 hex digits>", "allow": ["mcp:docs/search"]}
   ],
   "servers": [
-    {"namespace": "docs", "transport": "http", "url": "http://127.0.0.1:9100/mcp", "allow_private": true}
+    {"namespace": "docs", "transport": "http", "url": "http://127.0.0.1:9100/mcp", "allow_private": ["127.0.0.1"]}
   ]
 }
 ```
@@ -53,6 +53,12 @@ and audits each call under the mount's identity.
 Install the bridge separately from `omnilink-acp`. For agents that need separate
 permissions or audit trails, use a dedicated OS account and OmniLink principal
 for each agent. See the [setup and isolation limits](clients/mcpfs-bridge/qualification.md).
+
+## Secrets with OmniLink Vault
+
+OmniLink can read its upstream credentials from [OpenBao](https://openbao.org) or HashiCorp
+Vault, and let agents use the secrets you grant them, with your approval where you ask for
+it. It is off by default. See the [setup guide](docs/vault.md).
 
 ## Development
 

@@ -347,7 +347,7 @@ def configure_phase2(c: Client) -> None:
     status, body = c.call('LIST', 'identity/mfa/method/totp')
     methods = (body.get('data') or {}).get('keys') or []
     if not methods:
-        raise SystemExit('no TOTP method: run configure-phase1.sh first')
+        raise SystemExit('no TOTP method: create the administrator first (docs/vault.md, step 3)')
     method = methods[0]
     if not c.exists('identity/mfa/login-enforcement/dashboard'):
         url = _data(c.ok('POST', 'identity/mfa/method/totp/admin-generate',
@@ -375,7 +375,7 @@ def configure_phase2(c: Client) -> None:
         'token_policies': ['monitor'], 'token_ttl': '5m', 'token_max_ttl': '10m', 'secret_id_ttl': SECRET_ID_TTL})
     for role in ('snapshot', 'monitor'):
         check_lifetime(c, f'approle-{role}', role)
-    print('roles snapshot and monitor created; their secret_ids are issued at install time (README)')
+    print('roles snapshot and monitor created; their secret_ids are not created here')
 
 
 def drill_expectations(c: Client, out: str) -> None:
