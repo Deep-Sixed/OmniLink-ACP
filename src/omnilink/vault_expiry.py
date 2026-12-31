@@ -230,19 +230,18 @@ class Logins:
                              login.who, reached, "" if reached == 1 else "s", stamp)
             said = self._owed[login.principal] = (stamp, reached)
         self._warned[login.principal] = said
-        return self._record(login.principal, stamp)
+        return self._record(login.principal)
 
-    def _record(self, principal: str | None, stamp: str) -> bool:
+    def _record(self, principal: str | None) -> bool:
         """Write the warning the audit log still lacks, if any. It is the memory a restart
         relies on, so one it refused is owed, and tried again at each check until it is
         written. Only the furthest step is owed: it covers the earlier ones."""
         owed = self._owed.get(principal)
-        if owed is None or owed[0] != stamp:                # none, or for a login since replaced
-            self._owed.pop(principal, None)
+        if owed is None:
             return True
         try:
             self.runtime.registry.audit.record(KIND, principal_id=principal, vault_reason=f"days_{owed[1]}",
-                                               vault_expires=stamp)
+                                               vault_expires=owed[0])
         except Exception as exc:                            # said already; not worth stopping for
             self._trouble(f"a vault login warning could not be audited ({type(exc).__name__}); it is tried again")
             return False

@@ -118,7 +118,9 @@ def full(c: va.Client) -> None:
     try:
         auths = va._data(m.ok('GET', 'sys/auth'))
         principal_accessors = {auths[k]['accessor'] for k in ('approle-agents/', 'approle-services/') if k in auths}
-        names = va._data(m.ok('LIST', 'identity/group/name')).get('keys', [])
+        # 404: no group exists yet, before the first add-project. The policies are checked all the same.
+        groups = m.call('LIST', 'identity/group/name')[0] != 404
+        names = va._data(m.ok('LIST', 'identity/group/name')).get('keys', []) if groups else []
         policies = va._data(m.ok('LIST', 'sys/policies/acl')).get('keys', [])
         expected = {}
         if os.environ.get('EXPECTED_MEMBERS'):

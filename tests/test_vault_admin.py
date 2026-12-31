@@ -91,9 +91,17 @@ def monitor(configured, tmp_path, monkeypatch):
 
 
 def test_the_monitor_finds_no_problem_in_a_backend_as_it_is_set_up(configured, monitor):
-    """Including the policies the product itself ships, whichever they are."""
-    va.add_project(configured[1], 'web')
+    """Including the policies the product itself ships, whichever they are; before the
+    first project, when no group exists, and after it."""
+    server, c = configured
+    assert c.call('LIST', 'identity/group/name')[0] == 404
     assert monitor() == []
+    va.add_project(c, 'web')
+    assert monitor() == []
+    for level in va.LEVELS:                                         # as it was, for the other tests
+        server.api('DELETE', f'identity/group/name/g-web-{level}')
+        server.api('DELETE', f'sys/policies/acl/p-web-{level}')
+    va.regenerate_manager(c)
 
 
 @pytest.mark.parametrize('name', ['default', 'default-ceiling', 'login-agents-demo', 'omnilink-runtime'])
