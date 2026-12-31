@@ -227,45 +227,47 @@ class Logins:
         """Say that a step is reached, once, and record it in the audit log. Whether nothing
         is left to record.
 
-        It was said if the audit log has it, or if it is owed: a record is kept in a file until
-        the audit log has it, tried again at each check. So neither a
-        restart before that nor one while the audit log still refuses repeats a warning.
-        Only the furthest step is owed: it covers the earlier ones."""
+        For one login, known by its expiry, what counts is the furthest step that was said:
+        in the audit log, or owed to it (kept in a file until the audit log has it, tried
+        again at each check). Only a further one is said. The clock decides that alone. It
+        never changes what was said, so a clock set back neither repeats a warning nor
+        drops or rewrites the record of one. Of several owed, the furthest is recorded: it
+        covers the earlier ones."""
         who, stamp = login.principal, _iso(expires)
         reached = step((expires - self._wall()) / DAY)
-        if reached is None:
-            self._owed.drop(who)                            # for a login since replaced, if any
-            return True
-
-        def covers(warning: tuple[str, int] | None) -> bool:
-            return warning is not None and warning[0] == stamp and warning[1] <= reached
-
-        if covers(self._recorded.get(who)):
-            return True
-        recorded = self._last_warned(who)
-        if covers(recorded):
-            self._recorded[who] = recorded
+        owed = self._owed.get(who)
+        if owed is not None and owed[0] != stamp:           # for a login since replaced
             self._owed.drop(who)
+            owed = None
+        if owed is None and reached is None:
             return True
-        if not covers(self._owed.get(who)):
+        recorded = self._recorded_step(who, stamp)
+        if owed is not None and recorded is not None and recorded <= owed[1]:
+            self._owed.drop(who)                            # written, but not yet seen to be
+            owed = None
+        said = min((s for s in (recorded, owed[1] if owed else None) if s is not None), default=None)
+        if reached is not None and (said is None or reached < said):
             if reached == 0:
                 _log.warning("the vault login of %s expired on %s; replace it", login.who, stamp)
             else:
                 _log.warning("the vault login of %s expires within %d day%s, on %s; replace it before then",
                              login.who, reached, "" if reached == 1 else "s", stamp)
+            owed = (stamp, reached)
+        if owed is None:
+            return True
         try:
             # Before the audit log is tried: it can take long to refuse, and the gateway may
             # be killed meanwhile.
-            self._owed.put(who, (stamp, reached))
+            self._owed.put(who, owed)
         except Exception as exc:
             self._trouble(f"a vault login warning could not be kept in a file ({type(exc).__name__})")
         try:
-            self.runtime.registry.audit.record(KIND, principal_id=who, vault_reason=f"days_{reached}",
+            self.runtime.registry.audit.record(KIND, principal_id=who, vault_reason=f"days_{owed[1]}",
                                                vault_expires=stamp)
         except Exception as exc:                            # said already; not worth stopping for
             self._trouble(f"a vault login warning could not be audited ({type(exc).__name__}); it is tried again")
             return False
-        self._recorded[who] = (stamp, reached)
+        self._recorded[who] = owed
         self._owed.drop(who)
         return True
 
@@ -275,17 +277,25 @@ class Logins:
             self._troubles.add(text)
             _log.warning("%s", text)
 
-    def _last_warned(self, principal: str | None) -> tuple[str, int] | None:
-        row = self.runtime.store.query_one(
-            "SELECT detail FROM audit_events WHERE kind = ? AND principal_id IS ? ORDER BY id DESC LIMIT 1",
-            (KIND, principal))
-        if row is None:
+    def _recorded_step(self, principal: str | None, stamp: str) -> int | None:
+        """The furthest step the audit log has for this login. All its warnings are read, a
+        few a month: the last one may be for a login that was replaced and is back."""
+        known = self._recorded.get(principal)
+        if known is not None and known[0] == stamp:
+            return known[1]
+        steps = []
+        for row in self.runtime.store.query(
+                "SELECT detail FROM audit_events WHERE kind = ? AND principal_id IS ?", (KIND, principal)):
+            try:
+                detail = json.loads(row["detail"])
+                if detail["vault_expires"] == stamp:
+                    steps.append(int(detail["vault_reason"].removeprefix("days_")))
+            except (KeyError, ValueError, AttributeError, TypeError):
+                continue
+        if not steps:
             return None
-        detail = json.loads(row["detail"])
-        try:
-            return detail["vault_expires"], int(detail["vault_reason"].removeprefix("days_"))
-        except (KeyError, ValueError, AttributeError):
-            return None
+        self._recorded[principal] = (stamp, min(steps))
+        return min(steps)
 
     async def watch(self) -> None:
         """Check now and then every hour, until cancelled. Never fails: expiry is

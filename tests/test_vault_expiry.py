@@ -484,20 +484,138 @@ async def test_a_memory_that_cannot_be_read_holds_back_no_other_login(server, tm
         logins = Logins(a.runtime, wall=lambda: clock[0])
         await logins.check()
         clock[0] = max(f.expires for f in logins._found.values()) - 2 * DAY
-        real = Logins._last_warned
+        real = Logins._recorded_step
 
-        def last(self, principal):
+        def recorded_step(self, principal, stamp):
             if principal is None:
                 raise RuntimeError('database detail')
-            return real(self, principal)
+            return real(self, principal, stamp)
         with monkeypatch.context() as patch:
-            patch.setattr(Logins, '_last_warned', last)
+            patch.setattr(Logins, '_recorded_step', recorded_step)
             assert await logins.check() is False
             assert await logins.check() is False
         assert len(_warnings(caplog)) == 2                          # alice and bob, once each
         assert 'database detail' not in caplog.text
         assert await logins.check() is True
         assert len(_warnings(caplog)) == 3
+
+
+@pytest.mark.parametrize('restart', [True, False])
+@pytest.mark.parametrize('down', [True, False])
+@pytest.mark.parametrize('back_to', [10, 20])
+async def test_a_clock_set_back_changes_nothing_that_was_said(server, tmp_path, caplog, back_to, down, restart):  # noqa: F811
+    """The 7-day warning is said and owed; the clock is then set back to where the 14-day
+    step, or none, is due, while the audit log still refuses or once it has recovered."""
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        logins = Logins(a.runtime, wall=lambda: clock[0])
+        path = tmp_path / 'gateway.db.credentials' / 'vault-login-warnings.json'
+        said = lambda: [m for m in _warnings(caplog) if "'alice'" in m]
+        recorded = lambda: [d['vault_reason'] for p, d in a.audit(KIND) if p == 'alice']
+
+        async def at(days):
+            nonlocal logins
+            clock[0] = expires - days * DAY
+            if restart:
+                logins = Logins(a.runtime, wall=lambda: clock[0])
+            return await logins.check()
+        await logins.check()
+        expires = logins._found['alice'].expires
+        with _audit_down(a.runtime):
+            assert await at(6) is False
+            if down:
+                for _ in range(2):
+                    assert await at(back_to) is False               # still owed, and still tried
+                assert json.loads(path.read_text())['warnings']['principal:alice'][1] == 7
+        for days in (back_to, back_to, 6, 6, back_to, 5):
+            assert await at(days) is True
+            assert len(said()) == 1 and recorded() == ['days_7'] and not path.exists()
+        await at(2)                                                 # a further step is said as ever
+        await at(back_to)
+        await at(2)
+        assert len(said()) == 2 and 'within 3 days' in said()[1] and recorded() == ['days_7', 'days_3']
+
+
+@pytest.mark.parametrize('seed', range(8))
+def test_any_order_of_events_gives_each_warning_once_and_records_what_was_given(tmp_path, caplog, seed):
+    """Random sequences of clock changes in both directions, audit failures and recoveries,
+    restarts and replaced logins, against a model: per login, only a step further than any
+    said is said, once, and the audit log ends up with the furthest one that was, and
+    nothing that was not. No backend: what it answers is given."""
+    import random
+    from types import SimpleNamespace
+    from omnilink.core.registry import Registry
+    from omnilink.core.store import Store
+    store = Store(tmp_path / 'gateway.db')
+    try:
+        runtime = SimpleNamespace(store=store, registry=Registry(store))
+        path = tmp_path / 'gateway.db.credentials' / 'vault-login-warnings.json'
+        rng, clock, base = random.Random(seed), [0.0], 1_800_000_000
+        login = vault_expiry.Login(None, 'gateway', None)
+        for sequence in range(25):
+            start = lambda: Logins(runtime, wall=lambda: clock[0])
+            # Two logins that take turns; each sequence has its own.
+            expiries = [base + (sequence * 2 + n) * 100 * DAY for n in range(2)]
+            current, logins, down, story = expiries[0], start(), False, []
+            said = {e: [] for e in expiries}                        # the model: the steps said, by login
+            given = {e: set() for e in expiries}                    # the same, never forgotten
+            recorded = lambda e: [int(json.loads(r['detail'])['vault_reason'][5:]) for r in store.query(
+                'SELECT detail FROM audit_events WHERE kind = ? ORDER BY id', (KIND,))
+                if json.loads(r['detail'])['vault_expires'] == vault_expiry._iso(e)]
+            events = rng.choices(('clock', 'clock', 'clock', 'audit', 'restart', 'replace', 'same'), k=14)
+            for event in (*events, 'up', 'same', 'restart'):
+                if event == 'clock':
+                    clock[0] = current - rng.choice((20, 14, 13.9, 10, 7, 6, 3.1, 3, 2, 1, 0.5, 0, -2)) * DAY
+                elif event == 'restart':
+                    logins = start()
+                elif event == 'replace':
+                    left = current
+                    current = expiries[current == expiries[0]]
+                    clock[0] += rng.choice((0, 100, -100)) * DAY
+                    said[left] = said[left] and [min(recorded(left))] if recorded(left) else []     # else forgotten
+                elif event in ('audit', 'up') and (event == 'audit' or down):
+                    down = not down
+                    with store.transaction() as conn:
+                        conn.execute('CREATE TRIGGER audit_down BEFORE INSERT ON audit_events BEGIN'
+                                     " SELECT RAISE(ABORT, 'refused for a test'); END" if down else 'DROP TRIGGER audit_down')
+                story.append((event, round((current - clock[0]) / DAY, 1), down))
+                before = len(_warnings(caplog))
+                settled = logins._warn(login, current)
+                reached = step((current - clock[0]) / DAY)
+                new = reached is not None and all(reached < s for s in said[current])
+                if new:
+                    said[current].append(reached)
+                    given[current].add(reached)
+                assert len(_warnings(caplog)) - before == new, story
+                assert settled is not path.exists(), story
+                assert all(set(recorded(e)) <= given[e] for e in expiries), story      # only what was given
+            assert not down and settled, story
+            for expires in expiries:
+                assert len(set(recorded(expires))) == len(recorded(expires)), story        # none twice
+                assert recorded(expires) == sorted(recorded(expires), reverse=True), story
+            assert min(recorded(current), default=None) == min(said[current], default=None), story
+    finally:
+        store.close()
+
+
+async def test_a_login_put_back_is_not_warned_of_again(server, tmp_path, caplog):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        start = lambda: Logins(a.runtime, wall=lambda: clock[0])
+        said = lambda: len([m for m in _warnings(caplog) if "'alice'" in m])
+        mount, role_id, first = server.logins['alice']
+        logins = start()
+        await logins.check()
+        clock[0] = logins._found['alice'].expires - 2 * DAY
+        await logins.check()
+        assert said() == 1
+        await asyncio.sleep(1.1)
+        other = server.api('POST', f'auth/{mount}/role/claude-code/secret-id')['data']['secret_id']
+        for secret_id, expected in ((other, 2), (first, 2), (other, 2)):
+            a.access.set_identity('alice', mount, role_id, secret_id, set_by='test')
+            await start().check()
+            await logins.check()
+            assert said() == expected
 
 
 # -- what a check must not disturb --------------------------------------------------------------------------------
