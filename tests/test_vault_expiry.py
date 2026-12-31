@@ -276,6 +276,94 @@ async def test_a_warning_the_audit_log_missed_is_recorded_once_it_recovers(serve
             assert len(said()) == 1 and recorded() == ['days_7']
 
 
+@pytest.mark.parametrize('recovered', [True, False])
+async def test_a_restart_before_the_record_is_tried_again_repeats_nothing(server, tmp_path, caplog, recovered):  # noqa: F811
+    """The gateway stops with a record owed: after the audit log recovered but before the
+    next check, or while it still refuses. Every login, the gateway's own too."""
+    async with api(server, tmp_path) as a:
+        clock = [0.0]
+        start = lambda: Logins(a.runtime, wall=lambda: clock[0])
+        logins = start()
+        await logins.check()
+        clock[0] = max(f.expires for f in logins._found.values()) - 2 * DAY
+        recorded = lambda: sorted((str(p), d['vault_reason']) for p, d in a.audit(KIND))
+        everyone = [('None', 'days_3'), ('alice', 'days_3'), ('bob', 'days_3')]
+        with _audit_down(a.runtime):
+            await logins.check()
+            assert len(_warnings(caplog)) == 3 and recorded() == []
+            if not recovered:
+                for _ in range(2):
+                    assert await start().check() is False
+                assert len(_warnings(caplog)) == 3 and recorded() == []
+        for _ in range(3):
+            assert await start().check() is True
+            assert len(_warnings(caplog)) == 3 and recorded() == everyone
+
+
+async def test_what_is_owed_is_kept_in_a_private_file_only_while_owed(server, tmp_path, caplog):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        start = lambda: Logins(a.runtime, wall=lambda: clock[0])
+        path = tmp_path / 'gateway.db.credentials' / 'vault-login-warnings.json'
+        said = lambda: len([m for m in _warnings(caplog) if "'alice'" in m])
+        logins = start()
+        await logins.check()
+        expires = logins._found['alice'].expires
+        clock[0] = expires - 10 * DAY
+        await logins.check()
+        assert said() == 1 and not path.exists()                    # recorded at once: no file
+        with _audit_down(a.runtime):
+            clock[0] = expires - 2 * DAY
+            await start().check()
+            assert said() == 2 and path.stat().st_mode & 0o777 == 0o600
+            held = json.loads(path.read_text())
+            assert held['principal:alice'] == [vault_expiry._iso(expires), 3] and set(held) == {'gateway', 'principal:alice'}
+            clock[0] = expires - DAY / 2                            # a further step, after a restart
+            await start().check()
+            await start().check()
+            assert said() == 3 and json.loads(path.read_text())['principal:alice'][1] == 1
+            # Damaged, a link, or readable by others: not trusted, and nothing fails.
+            text = path.read_text()
+            for damage in ('{', '[]', '{"principal:alice": 1}', '{"principal:alice": ["x", "y"]}', '[' * 100_000):
+                path.write_text(damage)
+                assert start()._owed.get('alice') is None
+            path.write_text(text)
+            path.chmod(0o644)
+            assert start()._owed.get('alice') is None
+            path.chmod(0o600)
+            real = path.rename(path.with_name('elsewhere'))
+            path.symlink_to(real)
+            assert start()._owed.get('alice') is None
+            path.unlink()
+            real.rename(path)
+        await start().check()
+        assert said() == 3 and not path.exists()
+        assert [d['vault_reason'] for p, d in a.audit(KIND) if p == 'alice'] == ['days_14', 'days_1']
+
+
+async def test_a_file_that_cannot_be_written_is_said_and_only_a_restart_repeats(server, tmp_path, monkeypatch, caplog):  # noqa: F811
+    from omnilink.principal_credentials import SecretFiles
+
+    def full(self, path, secret):
+        raise OSError(28, 'No space left on device')
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        logins = Logins(a.runtime, wall=lambda: clock[0])
+        said = lambda: len([m for m in _warnings(caplog) if "'alice'" in m])
+        await logins.check()
+        clock[0] = logins._found['alice'].expires - 2 * DAY
+        with _audit_down(a.runtime):
+            with monkeypatch.context() as patch:
+                patch.setattr(SecretFiles, 'write', full)
+                for _ in range(3):
+                    await logins.check()
+                assert said() == 1
+                assert len([r for r in caplog.records if 'could not be kept in a file' in r.getMessage()]) == 1
+            await logins.check()                                    # the disk has room again
+            await Logins(a.runtime, wall=lambda: clock[0]).check()
+            assert said() == 1
+
+
 async def test_the_next_step_and_a_new_login_are_warned_of_after_a_missed_record(server, tmp_path, caplog):  # noqa: F811
     async with api(server, tmp_path, identities=('alice',)) as a:
         clock = [0.0]
@@ -501,6 +589,62 @@ def test_a_real_gateway_checks_at_start_and_serves_with_the_backend_down(server,
     finally:
         process.terminate()
         assert process.wait(20) is not None
+
+
+def test_a_real_gateway_killed_while_a_record_is_owed_does_not_warn_again(server, tmp_path):  # noqa: F811
+    """SIGKILL, so nothing is put in order at the stop: first while the audit log refuses,
+    then once it has recovered."""
+    import sqlite3
+    from conftest import free_port
+    config = server.config()
+    server.api('POST', 'auth/approle-omnilink/role/omnilink/secret-id-ttl', {'secret_id_ttl': '120h'})
+    try:
+        role_id, secret_id = server.approle_files(stem='killed')
+    finally:
+        server.api('POST', 'auth/approle-omnilink/role/omnilink/secret-id-ttl', {'secret_id_ttl': '768h'})
+    file = tmp_path / 'vault.json'
+    file.write_text(json.dumps({'vault': {
+        'address': config.address, 'ca_file': config.ca_file, 'server_name': config.server_name,
+        'approle': {'role_id_file': str(role_id), 'secret_id_file': str(secret_id)}}}))
+    setup = Setup(tmp_path)
+    setup.write(setup.config())
+    owed = tmp_path / 'gateway.db.credentials' / 'vault-login-warnings.json'
+
+    def database(sql):
+        with contextlib.closing(sqlite3.connect(setup.database, timeout=20)) as conn, conn:
+            return conn.execute(sql).fetchall()
+
+    def run(until, *, vault=True):
+        """Start it, wait for ``until``, kill it; its log."""
+        log = tmp_path / 'run.log'
+        with log.open('w') as out:
+            process = subprocess.Popen([
+                sys.executable, '-m', 'omnilink.cli', '--config', str(setup.path), '--port', str(free_port()),
+                '--admin-port', str(free_port()), *(['--vault', str(file)] if vault else [])], stdout=out, stderr=out)
+        try:
+            deadline = time.monotonic() + 40
+            while not until(log.read_text()):
+                assert process.poll() is None and time.monotonic() < deadline, log.read_text()[-2000:]
+                time.sleep(0.1)
+            return log.read_text()
+        finally:
+            process.kill()
+            process.wait(20)
+
+    recorded = lambda: database(f"SELECT count(*) FROM audit_events WHERE kind = '{KIND}'")[0][0]
+    warning, refused = 'the vault login of the gateway expires', 'could not be audited'
+    run(lambda log: setup.database.exists() and database(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'audit_events'")[0][0], vault=False)
+    database(f"CREATE TRIGGER audit_down BEFORE INSERT ON audit_events WHEN NEW.kind = '{KIND}'"
+             " BEGIN SELECT RAISE(ABORT, 'refused for a test'); END")
+    first = run(lambda log: refused in log)
+    assert first.count(warning) == 1 and owed.exists() and recorded() == 0
+    assert run(lambda log: refused in log).count(warning) == 0
+    database('DROP TRIGGER audit_down')
+    assert run(lambda log: recorded() == 1 and not owed.exists()).count(warning) == 0
+    # Nothing is left to do, so nothing shows that the check ran: the ones above took under a second.
+    ended = time.monotonic() + 8
+    assert run(lambda log: time.monotonic() > ended).count(warning) == 0 and recorded() == 1
 
 
 async def test_the_management_api_shows_logins_to_administrators_only(server, tmp_path):  # noqa: F811

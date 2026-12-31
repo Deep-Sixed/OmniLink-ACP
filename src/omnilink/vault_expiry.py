@@ -12,19 +12,22 @@ and 1 day left. It never issues, replaces or revokes a login.
 - **Apart from everything else.** A check has its own connection and token. It never uses
   or drops the token real calls use, and its failure never makes them back off.
 - **Once per warning.** Each step is logged and audited once for one login and expiry. The
-  audit log is the memory, so a restart does not repeat it. A record the audit log refuses
-  is written once it recovers. (Only a restart while it still refuses can repeat a warning.)
+  audit log is the memory, so a restart does not repeat it. Until the
+  audit log has a record it is kept in a file beside the database, which a restart reads.
+  (A warning can repeat only if that file cannot be written either.)
 - **Nothing sensitive.** No ``secret_id``, ``role_id``, accessor, token or backend error
   body is kept, logged, audited or returned: only whose login it is, a state and a time.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
 import os
 import re
+import stat
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -154,9 +157,9 @@ class Logins:
         self.runtime = runtime
         self._wall = wall
         self._found: dict[str | None, Found] = {}
-        self._warned: dict[str | None, tuple[str, int]] = {}
-        #: Warnings said that the audit log has not taken yet.
-        self._owed: dict[str | None, tuple[str, int]] = {}
+        #: What the audit log is known to hold, and what it still lacks.
+        self._recorded: dict[str | None, tuple[str, int]] = {}
+        self._owed = _Owed(runtime.store.path)
         self._troubles: set[str] = set()
 
     def stored(self) -> list[Login]:
@@ -216,36 +219,49 @@ class Logins:
         return answered and recorded
 
     def _warn(self, login: Login, expires: float) -> bool:
-        """Say that a step is reached, once, and record it. Whether nothing is left to record."""
-        reached, stamp = step((expires - self._wall()) / DAY), _iso(expires)
+        """Say that a step is reached, once, and record it in the audit log. Whether nothing
+        is left to record.
+
+        It was said if the audit log has it, or if it is owed: a record is kept in a file until
+        the audit log has it, tried again at each check. So neither a
+        restart before that nor one while the audit log still refuses repeats a warning.
+        Only the furthest step is owed: it covers the earlier ones."""
+        who, stamp = login.principal, _iso(expires)
+        reached = step((expires - self._wall()) / DAY)
         if reached is None:
-            self._owed.pop(login.principal, None)
+            self._owed.drop(who)                            # for a login since replaced, if any
             return True
-        said = self._warned.get(login.principal) or self._last_warned(login.principal)
-        if said is None or said[0] != stamp or said[1] > reached:
+
+        def covers(warning: tuple[str, int] | None) -> bool:
+            return warning is not None and warning[0] == stamp and warning[1] <= reached
+
+        if covers(self._recorded.get(who)):
+            return True
+        recorded = self._last_warned(who)
+        if covers(recorded):
+            self._recorded[who] = recorded
+            self._owed.drop(who)
+            return True
+        if not covers(self._owed.get(who)):
             if reached == 0:
                 _log.warning("the vault login of %s expired on %s; replace it", login.who, stamp)
             else:
                 _log.warning("the vault login of %s expires within %d day%s, on %s; replace it before then",
                              login.who, reached, "" if reached == 1 else "s", stamp)
-            said = self._owed[login.principal] = (stamp, reached)
-        self._warned[login.principal] = said
-        return self._record(login.principal)
-
-    def _record(self, principal: str | None) -> bool:
-        """Write the warning the audit log still lacks, if any. It is the memory a restart
-        relies on, so one it refused is owed, and tried again at each check until it is
-        written. Only the furthest step is owed: it covers the earlier ones."""
-        owed = self._owed.get(principal)
-        if owed is None:
-            return True
         try:
-            self.runtime.registry.audit.record(KIND, principal_id=principal, vault_reason=f"days_{owed[1]}",
-                                               vault_expires=owed[0])
+            # Before the audit log is tried: it can take long to refuse, and the gateway may
+            # be killed meanwhile.
+            self._owed.put(who, (stamp, reached))
+        except Exception as exc:
+            self._trouble(f"a vault login warning could not be kept in a file ({type(exc).__name__})")
+        try:
+            self.runtime.registry.audit.record(KIND, principal_id=who, vault_reason=f"days_{reached}",
+                                               vault_expires=stamp)
         except Exception as exc:                            # said already; not worth stopping for
             self._trouble(f"a vault login warning could not be audited ({type(exc).__name__}); it is tried again")
             return False
-        del self._owed[principal]
+        self._recorded[who] = (stamp, reached)
+        self._owed.drop(who)
         return True
 
     def _trouble(self, text: str) -> None:
@@ -309,6 +325,74 @@ class Logins:
                 "warnings": sum(e["warning"] is not None for e in active),
                 "refused": sum(e["state"] == "refused" for e in active),
                 "unknown": sum(e["expires_at"] is None and e["state"] != "no_expiry" for e in active)}
+
+
+class _Owed:
+    """The warnings said that the audit log does not have yet, by login: ``(expiry, step)``. In
+    a ``0600`` file of this user beside the database, not in it, because what stops the
+    audit log may stop the whole database. It exists only while something is owed, and
+    holds client names, times and steps, nothing of a login. A file that cannot be read as
+    that counts as empty."""
+
+    NAME = "vault-login-warnings.json"
+    MAX = 1 << 20
+
+    def __init__(self, database: str | os.PathLike):
+        from .principal_credentials import SecretFiles
+        self._files = SecretFiles(database)
+        self._path = self._files.directory / self.NAME
+        self._held: dict[str, tuple[str, int]] | None = None
+        self._unsaved = False
+
+    @staticmethod
+    def _key(principal: str | None) -> str:
+        return "gateway" if principal is None else f"principal:{principal}"
+
+    def _all(self) -> dict[str, tuple[str, int]]:
+        if self._held is None:
+            self._held = self._read()
+        return self._held
+
+    def _read(self) -> dict[str, tuple[str, int]]:
+        try:
+            fd = os.open(self._path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd) as handle:
+                st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_size > self.MAX \
+                        or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+                    return {}
+                found = json.load(handle)
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return {k: (v[0], v[1]) for k, v in found.items()
+                if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and v[1] in (0, *STEPS)} \
+            if isinstance(found, dict) else {}
+
+    def get(self, principal: str | None) -> tuple[str, int] | None:
+        return self._all().get(self._key(principal))
+
+    def put(self, principal: str | None, warning: tuple[str, int]) -> None:
+        """Remembered in memory whatever happens; raises if the file cannot be written."""
+        if self.get(principal) == warning and not self._unsaved:
+            return
+        self._all()[self._key(principal)] = warning
+        self._save()
+
+    def drop(self, principal: str | None) -> None:
+        if self._all().pop(self._key(principal), None) is not None:
+            # A leftover entry is harmless: it names a warning that was said.
+            with contextlib.suppress(Exception):
+                self._save()
+
+    def _save(self) -> None:
+        self._unsaved = True
+        if self._held:
+            self._files._ready()
+            self._files.write(self._path, json.dumps(self._held, sort_keys=True))
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self._path)
+        self._unsaved = False
 
 
 def _file(path: str) -> tuple | None:
