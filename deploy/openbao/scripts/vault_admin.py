@@ -145,8 +145,7 @@ MONITOR_POLICY = ('# monitor: read-only checks for the local monitor (membership
 _GLOBAL = re.compile(r'^(\*|\+|[^/]+/\*|[^/]+/\+.*|(secret|human|omnilink)/(data|metadata|delete|destroy|undelete)/[*+].*'
                      r'|sys/.*\*|auth/.*\*|identity/[^g].*\*)$')
 _ALLOWED_GLOBS = {'identity/group/name/g-*', 'identity/entity/name/principal-*', 'identity/group/name/*',
-                  'identity/entity/id/*', 'sys/policies/acl/*', 'auth/approle-agents/role/*',
-                  'auth/approle-services/role/*', 'omnilink/data/*', 'human/data/*', 'human/delete/*',
+                  'identity/entity/id/*', 'sys/policies/acl/*', 'omnilink/data/*', 'human/data/*', 'human/delete/*',
                   'human/metadata/*'}
 
 
@@ -164,11 +163,21 @@ def lint(name: str, text: str) -> list[str]:
         if '{{' in path:
             problems.append(f'{name}: "{path}" uses a template other than the principal marker')
             continue
-        if path in _ALLOWED_GLOBS:
+        # Stored logins: a policy may look up its own role's, and nothing else of any AppRole
+        # mount. The monitor runs this on the policies in place, so one that was widened to
+        # issue, revoke or read logins is reported, not only refused here.
+        own = {'omnilink-runtime': 'auth/approle-omnilink/role/omnilink/secret-id/lookup'}.get(name)
+        if m := re.fullmatch(r'login-(agents|services)-([a-z0-9-]+)', name):
+            own = f'auth/approle-{m.group(1)}/role/{m.group(2)}/secret-id/lookup'
+        if path == own:
             continue
-        # A principal's policy on its own login (login_policy), and only its own.
-        if (m := re.fullmatch(r'auth/approle-(agents|services)/role/([a-z0-9-]+)/secret-id/lookup', path)) \
-                and name == f'login-{m.group(1)}-{m.group(2)}':
+        if re.match(r'auth/(approle|[^/]*[+*])', path):
+            problems.append(f'{name}: "{path}" reaches AppRole logins or roles beyond looking up its own')
+            continue
+        if name.startswith('login-'):
+            problems.append(f'{name}: "{path}" is not the lookup of its own login')
+            continue
+        if path in _ALLOWED_GLOBS:
             continue
         if _GLOBAL.match(path):
             problems.append(f'{name}: global wildcard path "{path}"')

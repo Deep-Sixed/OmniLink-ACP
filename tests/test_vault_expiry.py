@@ -104,8 +104,50 @@ def test_the_policies_hold_only_the_lookup_and_pass_the_lint():
     assert va.lint('omnilink-runtime', va.RUNTIME_POLICY) == []
     for name in ('demo', 'omnilink', 'for-human'):                  # names of reserved mounts too
         assert va.lint(f'login-agents-{name}', va.login_policy('agents', name)) == []
-    # Another role's login is not excused by the name of a mount in it.
-    assert va.lint('login-agents-demo', va.login_policy('agents', 'omnilink'))
+
+
+@pytest.mark.parametrize('name, path', [(name, path) for name in ('login-agents-demo', 'omnilink-runtime', 'p-demo-ro')
+                                        for path in (
+    'auth/approle-agents/role/demo/secret-id', 'auth/approle-agents/role/demo/secret-id/destroy',
+    'auth/approle-agents/role/demo/secret-id-accessor/destroy', 'auth/approle-agents/role/demo/custom-secret-id',
+    'auth/approle-agents/role/demo/role-id', 'auth/approle-agents/role/demo', 'auth/approle-agents/role/*',
+    'auth/approle-agents/role/+/secret-id/lookup', 'auth/approle-agents/role/other/secret-id/lookup',
+    'auth/approle-services/role/demo/secret-id/lookup', 'auth/+/role/demo/secret-id', 'auth/*')])
+def test_a_policy_in_place_that_reaches_more_of_the_logins_is_reported(name, path):
+    """What the backend monitor runs on every policy it finds (monitor.py, full)."""
+    assert va.lint(name, f'path "{path}" {{ capabilities = ["update"] }}')
+
+
+def test_a_login_policy_that_reaches_anything_else_is_reported():
+    extra = '\npath "secret/data/demo/*" { capabilities = ["read"] }\n'
+    assert va.lint('login-agents-demo', va.login_policy('agents', 'demo') + extra)
+    assert va.lint('omnilink-manager', va.manager_policy(['demo'])) == [] == va.lint('monitor', va.MONITOR_POLICY)
+
+
+async def test_a_policy_already_too_broad_is_not_used_and_is_reported(server, tmp_path, monkeypatch):  # noqa: F811
+    """OmniLink cannot narrow what the backend allows. With a policy that would let every
+    login issue and destroy logins, a check still only signs in and looks its own up, and
+    the text read back from the backend is reported."""
+    broad = ('path "auth/approle-agents/role/claude-code/secret-id" { capabilities = ["update", "list"] }\n'
+             'path "auth/approle-agents/role/claude-code/secret-id/destroy" { capabilities = ["update"] }\n')
+    calls, real = [], vault.VaultClient._request
+
+    async def request(self, method, path, **kwargs):
+        calls.append((method, path))
+        return await real(self, method, path, **kwargs)
+    monkeypatch.setattr(vault.VaultClient, '_request', request)
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        with _swapped(server, 'login-agents-claude-code', va.login_policy('agents', 'claude-code') + broad):
+            stored = lambda: sorted(server.api('LIST', 'auth/approle-agents/role/claude-code/secret-id')['data']['keys'])
+            before = stored()
+            logins = Logins(a.runtime)
+            await logins.check()
+            assert _by(logins)['alice']['state'] == 'ok' and stored() == before
+            text = server.api('GET', 'sys/policies/acl/login-agents-claude-code')['data']['policy']
+            assert len(va.lint('login-agents-claude-code', text)) == 2
+    assert calls == [(method, f'/v1/auth/{mount}/{path}') for mount, role in (
+        ('approle-omnilink', 'omnilink'), ('approle-agents', 'claude-code'))
+        for method, path in (('POST', 'login'), ('POST', f'role/{role}/secret-id/lookup'))]
 
 
 # -- the expiry -----------------------------------------------------------------------------------------------------
