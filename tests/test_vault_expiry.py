@@ -1,0 +1,396 @@
+"""OmniLink Vault: when the stored logins expire (vault_expiry).
+
+Against OpenBao and HashiCorp Vault in development mode, provisioned with the real
+administrator tool. ``alice`` signs in as the AppRole ``claude-code`` and ``bob`` as
+``backup-job`` (tests/test_vault_secrets_api.py). Expiry times are the backend's own; only
+OmniLink's clock is moved, to reach each warning.
+"""
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+from datetime import datetime
+
+import pytest
+from test_front import Setup
+from test_vault_secrets_api import api, server, va  # noqa: F401  (the module-scoped fixture)
+
+from omnilink import vault, vault_expiry
+from omnilink.vault_expiry import DAY, KIND, STEPS, Logins, step
+
+OLD_RUNTIME = 'path "omnilink/data/*" {\n  capabilities = ["read"]\n}\n'
+
+
+@contextlib.contextmanager
+def _swapped(server, name, text):
+    """A policy as it was before this right existed, for the length of a test."""
+    was = server.api('GET', f'sys/policies/acl/{name}')['data']['policy']
+    server.api('PUT', f'sys/policies/acl/{name}', {'policy': text})
+    try:
+        yield
+    finally:
+        server.api('PUT', f'sys/policies/acl/{name}', {'policy': was})
+
+
+def _real_expiry(server, mount, role, secret_id):
+    found = server.api('POST', f'auth/{mount}/role/{role}/secret-id/lookup', {'secret_id': secret_id})['data']
+    return datetime.fromisoformat(re.sub(r'\.\d+', '', found['expiration_time']).replace('Z', '+00:00')).timestamp()
+
+
+def _by(logins):
+    return {e['principal']: e for e in logins.view()}
+
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if 'vault login of' in r.getMessage()]
+
+
+# -- the right to look up, and nothing more -------------------------------------------------------------------------
+
+def test_each_login_can_look_up_only_its_own_role_and_change_nothing(server):  # noqa: F811
+    """Role isolation on the real backend: agents, services and the gateway, including two
+    principals of the same name on the two mounts."""
+    c = va.Client(f'http://127.0.0.1:{server.dev_port}', '', None, 'root')
+    for kind in ('agents', 'services'):
+        va.add_principal(c, kind, 'same-name')
+    roles = {('approle-agents', 'claude-code'), ('approle-services', 'backup-job'), ('approle-omnilink', 'omnilink'),
+             ('approle-agents', 'same-name'), ('approle-services', 'same-name')}
+    held = {}
+    for mount, role in roles:
+        role_id = server.api('GET', f'auth/{mount}/role/{role}/role-id')['data']['role_id']
+        issued = server.api('POST', f'auth/{mount}/role/{role}/secret-id')['data']
+        token = server.api('POST', f'auth/{mount}/login', {'role_id': role_id, 'secret_id': issued['secret_id']},
+                           token=None)['auth']['client_token']
+        held[mount, role] = token, issued['secret_id'], issued['secret_id_accessor']
+
+    def status(method, path, body, token):
+        try:
+            server.api(method, path, body, token=token)
+        except urllib.error.HTTPError as exc:
+            return exc.code
+        return 200
+
+    for (mount, role), (token, _, _) in held.items():
+        for (other_mount, other), (_, secret_id, accessor) in held.items():
+            base = f'auth/{other_mount}/role/{other}'
+            own = (mount, role) == (other_mount, other)
+            assert status('POST', f'{base}/secret-id/lookup', {'secret_id': secret_id}, token) == (200 if own else 403), \
+                (mount, role, other_mount, other)
+            # Not even for its own role: issue, list, look up by accessor, revoke, read or change the role.
+            for method, path, body in (
+                    ('POST', 'secret-id', {}), ('LIST', 'secret-id', None),
+                    ('POST', 'custom-secret-id', {'secret_id': 'chosen-by-the-caller'}),
+                    ('POST', 'secret-id-accessor/lookup', {'secret_id_accessor': accessor}),
+                    ('POST', 'secret-id-accessor/destroy', {'secret_id_accessor': accessor}),
+                    ('POST', 'secret-id/destroy', {'secret_id': secret_id}),
+                    ('GET', 'role-id', None), ('POST', 'role-id', {'role_id': 'x'}), ('GET', '', None),
+                    ('POST', 'secret-id-ttl', {'secret_id_ttl': '9000h'}), ('POST', '', {'secret_id_ttl': '9000h'}),
+                    ('DELETE', '', None)):
+                assert status(method, f'{base}/{path}'.rstrip('/'), body, token) == 403, (mount, role, method, path)
+
+
+def test_the_policies_hold_only_the_lookup_and_pass_the_lint():
+    agent = va.login_policy('agents', 'demo')
+    assert re.findall(r'path "([^"]+)" \{\s+capabilities = (\[.*?\])', agent) == [
+        ('auth/approle-agents/role/demo/secret-id/lookup', '["update"]')]
+    assert re.findall(r'path "([^"]+)" \{\s+capabilities = (\[.*?\])', va.RUNTIME_POLICY) == [
+        ('omnilink/data/*', '["read"]'), ('auth/approle-omnilink/role/omnilink/secret-id/lookup', '["update"]')]
+    assert va.lint('omnilink-runtime', va.RUNTIME_POLICY) == []
+    for name in ('demo', 'omnilink', 'for-human'):                  # names of reserved mounts too
+        assert va.lint(f'login-agents-{name}', va.login_policy('agents', name)) == []
+    # Another role's login is not excused by the name of a mount in it.
+    assert va.lint('login-agents-demo', va.login_policy('agents', 'omnilink'))
+
+
+# -- the expiry -----------------------------------------------------------------------------------------------------
+
+def test_the_steps():
+    assert [step(d) for d in (32, 14.01, 14, 7.5, 7, 3, 2, 1, 0.5, 0, -1)] == \
+        [None, None, 14, 14, 7, 3, 3, 1, 1, 0, 0]
+
+
+async def test_the_expiry_shown_is_the_backends_own(server, tmp_path):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        logins = Logins(a.runtime)
+        before = _by(logins)
+        assert set(before) == {None, 'alice', 'bob'}
+        assert {(e['state'], e['expires_at'], e['days_left']) for e in before.values()} == {('pending', None, None)}
+        assert await logins.check() is True
+        shown = _by(logins)
+        for principal in ('alice', 'bob'):
+            mount, _, secret_id = server.logins[principal]
+            role = {'alice': 'claude-code', 'bob': 'backup-job'}[principal]
+            real = _real_expiry(server, mount, role, secret_id)
+            assert shown[principal]['expires_at'] == vault_expiry._iso(real)
+            assert shown[principal]['state'] == 'ok' and shown[principal]['days_left'] == 31
+        gateway = open(vault.current().secret_id_file).read().strip()
+        assert shown[None]['expires_at'] == vault_expiry._iso(
+            _real_expiry(server, 'approle-omnilink', 'omnilink', gateway))
+        assert [shown[p]['kind'] for p in (None, 'alice', 'bob')] == ['gateway', 'agents', 'services']
+        assert logins.summary() == {'soonest_days': 31, 'expired': 0, 'warnings': 0, 'refused': 0, 'unknown': 0}
+
+
+async def test_each_warning_is_given_once_also_after_a_restart(server, tmp_path, caplog):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        logins = Logins(a.runtime, wall=lambda: clock[0])
+        await logins.check()
+        expires = logins._found['alice'].expires
+        # The gateway's own login was issued at another moment: watch alice's alone.
+        said = lambda: [m for m in _warnings(caplog) if "'alice'" in m]
+        clock[0] = expires - 20 * DAY
+        await logins.check()
+        assert said() == []
+        expected = 0
+        for days in STEPS:
+            clock[0] = expires - days * DAY + 60
+            for _ in range(3):
+                await logins.check()
+            expected += 1
+            assert len(said()) == expected and f'within {days} day' in said()[-1]
+            # A restart: nothing in memory. The audit log remembers.
+            logins = Logins(a.runtime, wall=lambda: clock[0])
+            await logins.check()
+            assert len(said()) == expected
+            assert _by(logins)['alice']['warning'] == days and _by(logins)['alice']['days_left'] == days - 1
+        clock[0] = expires + 60
+        await logins.check()
+        await logins.check()
+        assert len(said()) == expected + 1 and 'expired on' in said()[-1]
+        events = [d for p, d in a.audit(KIND) if p == 'alice']
+        assert [d['vault_reason'] for d in events] == ['days_14', 'days_7', 'days_3', 'days_1', 'days_0']
+        assert {d['vault_expires'] for d in events} == {vault_expiry._iso(expires)}
+        assert all(set(d) == {'vault_reason', 'vault_expires'} for d in events)
+
+
+async def test_after_a_long_stop_only_the_step_reached_is_said_and_a_new_login_starts_again(server, tmp_path, caplog):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        clock = [0.0]
+        logins = Logins(a.runtime, wall=lambda: clock[0])
+        await logins.check()
+        first = logins._found['alice'].expires
+        clock[0] = first - 2 * DAY
+        await logins.check()
+        said = [m for m in _warnings(caplog) if "'alice'" in m]
+        assert len(said) == 1 and 'within 3 days' in said[0]
+        # Replaced: the new login's own expiry counts, not the old one's.
+        await asyncio.sleep(1.1)                                    # the backend's times are shown in seconds
+        mount, role_id, _ = server.logins['alice']
+        issued = server.api('POST', f'auth/{mount}/role/claude-code/secret-id')['data']['secret_id']
+        a.access.set_identity('alice', mount, role_id, issued, set_by='test')
+        clock[0] = first - 20 * DAY
+        await logins.check()
+        second = logins._found['alice'].expires
+        assert second > first and _by(logins)['alice']['warning'] is None
+        clock[0] = second - 13 * DAY
+        await logins.check()
+        said = [m for m in _warnings(caplog) if "'alice'" in m]
+        assert len(said) == 2 and 'within 14 days' in said[1]
+
+
+# -- what a check must not disturb --------------------------------------------------------------------------------
+
+async def test_without_the_right_the_expiry_is_unknown_and_everything_works(server, tmp_path, caplog):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        a.access.grant('alice', 'secret/qg/', ['read'], created_by='test')
+        with _swapped(server, 'omnilink-runtime', OLD_RUNTIME), \
+                _swapped(server, 'login-agents-claude-code', 'path "sys/nothing" { capabilities = ["deny"] }'):
+            logins = Logins(a.runtime)
+            assert await logins.check() is True                     # answered: asked again in an hour, not at once
+            shown = _by(logins)
+            for principal in (None, 'alice'):
+                assert shown[principal]['state'] == 'no_permission'
+                assert shown[principal]['expires_at'] is shown[principal]['days_left'] is None
+            assert shown['bob']['state'] == 'ok'
+            assert logins.summary()['unknown'] == 2
+            assert (await a.call('get', {'names': ['secret/qg/api#token']})).json()['names'][
+                'secret/qg/api#token']['value'] == 'qg-api-value'
+            assert await vault.client().check(vault.Reference.parse('omnilink/upstreams/qg/shared#token')) == 'ok'
+        assert _warnings(caplog) == [] and a.audit(KIND) == []
+
+
+@pytest.mark.parametrize('reason', ['sealed', 'unavailable'])
+async def test_a_failed_check_keeps_what_is_known_and_does_not_hold_back_real_calls(server, tmp_path, monkeypatch,  # noqa: F811
+                                                                                     caplog, reason):
+    import httpx
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        a.access.grant('alice', 'secret/qg/', ['read'], created_by='test')
+        name = {'names': ['secret/qg/api#token']}
+        assert (await a.call('get', name)).status_code == 200
+        real = a.secrets._clients.copy()
+        tokens = {k: c._token for k, c in real.items()}
+        logins = Logins(a.runtime)
+        await logins.check()
+        known = _by(logins)['alice']['expires_at']
+
+        async def refuse(self, method, path, **_):
+            if reason == 'sealed':
+                return httpx.Response(503)
+            raise vault.VaultError('unavailable')
+        with monkeypatch.context() as patch:
+            patch.setattr(vault.VaultClient, '_request', refuse)
+            assert await logins.check() is False                    # tried again sooner
+        assert _by(logins)['alice']['state'] == reason and _by(logins)['alice']['expires_at'] == known
+        # The clients real calls use were not touched: same token, no back-off, nothing logged.
+        assert {k: c._token for k, c in real.items()} == tokens
+        assert all(c._backoff_until == 0 for c in real.values())
+        assert (await a.call('get', name)).status_code == 200
+        assert not [r for r in caplog.records if r.name == 'omnilink.vault']
+
+
+async def test_a_revoked_or_unreadable_login_is_said_as_such(server, tmp_path):  # noqa: F811
+    async with api(server, tmp_path, identities=('alice',)) as a:
+        mount, role_id, _ = server.logins['alice']
+        issued = server.api('POST', f'auth/{mount}/role/claude-code/secret-id')['data']['secret_id']
+        a.access.set_identity('alice', mount, role_id, issued, set_by='test')
+        logins = Logins(a.runtime)
+        await logins.check()
+        known = _by(logins)['alice']['expires_at']
+        server.api('POST', f'auth/{mount}/role/claude-code/secret-id/destroy', {'secret_id': issued})
+        await logins.check()
+        assert _by(logins)['alice']['state'] == 'refused' and _by(logins)['alice']['expires_at'] == known
+        assert logins.summary()['refused'] == 1
+        os.unlink(a.runtime.store.query_one('SELECT secret_id_file AS f FROM vault_identities')['f'])
+        await logins.check()
+        assert _by(logins)['alice']['state'] == 'unreadable'
+
+
+async def test_a_suspended_login_is_not_used(server, tmp_path, monkeypatch):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        used, real = [], vault_expiry.look_up
+
+        async def look_up(config):
+            used.append(config.approle_mount)
+            return await real(config)
+        monkeypatch.setattr(vault_expiry, 'look_up', look_up)
+        a.access.suspend('alice', True)
+        logins = Logins(a.runtime)
+        await logins.check()
+        assert used == ['approle-omnilink', 'approle-services'] and _by(logins)['alice']['state'] == 'suspended'
+        a.access.suspend('alice', False)
+        a.access.suspend(None, True)                                # the kill switch: no principal
+        used.clear()
+        await logins.check()
+        assert used == ['approle-omnilink']
+
+
+async def test_nothing_of_a_login_is_logged_audited_or_shown(server, tmp_path, monkeypatch, caplog):  # noqa: F811
+    caplog.set_level(logging.DEBUG)
+    seen, real = [], vault.VaultClient._request
+
+    async def request(self, method, path, **kwargs):
+        response = await real(self, method, path, **kwargs)
+        with contextlib.suppress(ValueError):
+            body = response.json()
+            seen.extend(str(v) for part in ('auth', 'data') for v in (body.get(part) or {}).values()
+                        if isinstance(v, str) and len(v) > 15 and not re.match(r'\d{4}-', v))
+        return response
+    monkeypatch.setattr(vault.VaultClient, '_request', request)
+    async with api(server, tmp_path) as a:
+        clock = [0.0]
+        logins = Logins(a.runtime, wall=lambda: clock[0])
+        await logins.check()
+        clock[0] = logins._found['alice'].expires + DAY             # every login warns
+        await logins.check()
+        assert len(_warnings(caplog)) == 3
+        config = vault.current()
+        secrets = [open(f).read().strip() for f in (config.role_id_file, config.secret_id_file)]
+        secrets += [s for _, role_id, secret_id in server.logins.values() for s in (role_id, secret_id)]
+        assert len(seen) >= 6                                       # tokens and accessors the backend returned
+        text = '\n'.join(r.getMessage() for r in caplog.records) + json.dumps(
+            [dict(e) for e in a.runtime.registry.audit.events()]) + json.dumps([logins.view(), logins.summary()]) \
+            + repr(logins._found)
+        assert [s for s in secrets + seen if s in text] == []
+
+
+async def test_the_watcher_survives_any_failure(server, tmp_path, monkeypatch, caplog):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        logins, calls = Logins(a.runtime), []
+
+        async def check():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError('secret detail')
+            return True
+        monkeypatch.setattr(logins, 'check', check)
+        monkeypatch.setattr(vault_expiry, 'RETRY', 0.01)
+        task = asyncio.create_task(logins.watch())
+        for _ in range(100):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        assert len(calls) == 2 and not task.done()                  # then it waits the full interval
+        assert 'RuntimeError' in caplog.text and 'secret detail' not in caplog.text
+        task.cancel()
+
+
+# -- the gateway and the management API ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('up', [True, False])
+def test_a_real_gateway_checks_at_start_and_serves_with_the_backend_down(server, tmp_path, up):  # noqa: F811
+    import httpx
+    from conftest import free_port
+    config = server.config()
+    if up:                                                          # a login with five days left
+        server.api('POST', 'auth/approle-omnilink/role/omnilink/secret-id-ttl', {'secret_id_ttl': '120h'})
+    try:
+        role_id, secret_id = server.approle_files(stem=f'process-{up}')
+    finally:
+        server.api('POST', 'auth/approle-omnilink/role/omnilink/secret-id-ttl', {'secret_id_ttl': '768h'})
+    file = tmp_path / 'vault.json'
+    file.write_text(json.dumps({'vault': {
+        'address': config.address if up else f'https://127.0.0.1:{free_port()}', 'ca_file': config.ca_file,
+        'server_name': config.server_name, 'approle': {'role_id_file': str(role_id), 'secret_id_file': str(secret_id)}}}))
+    setup = Setup(tmp_path)
+    setup.write(setup.config())
+    port, log = free_port(), tmp_path / 'gateway.log'
+    with log.open('w') as out:
+        process = subprocess.Popen([sys.executable, '-m', 'omnilink.cli', '--config', str(setup.path), '--port', str(port),
+                                    '--admin-port', str(free_port()), '--vault', str(file)], stdout=out, stderr=out)
+    try:
+        deadline, status = time.monotonic() + 40, None
+        while time.monotonic() < deadline and process.poll() is None:
+            with contextlib.suppress(httpx.HTTPError):
+                status = httpx.post(f'http://127.0.0.1:{port}/mcp', json={}).status_code
+            if status is not None and (not up or 'within 7 days' in log.read_text()):
+                break
+            time.sleep(0.2)
+        text = log.read_text()
+        assert process.poll() is None and status == 401, text[-2000:]
+        assert text.count('the vault login of the gateway expires within 7 days') == (1 if up else 0), text[-2000:]
+    finally:
+        process.terminate()
+        assert process.wait(20) is not None
+
+
+async def test_the_management_api_shows_logins_to_administrators_only(server, tmp_path):  # noqa: F811
+    from omnilink.management import AUDIT_EXPORT, Management
+    import httpx
+    async with api(server, tmp_path) as a:
+        plane = Management(a.runtime)
+        viewer = a.runtime.admins.create('watcher', 'viewer')
+        logins = vault_expiry.shared(a.runtime)
+        logins._wall = lambda: clock[0]
+        clock = [0.0]
+        await logins.check()
+        clock[0] = min(f.expires for f in logins._found.values()) - 2.5 * DAY
+        await logins.check()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=plane.app()), base_url='http://127.0.0.1') as http:
+            get = lambda path, token: http.get(f'/api/v1{path}', headers={'Authorization': f'Bearer {token}'})
+            shown = (await get('/vault/logins', a.tokens['admin'])).json()
+            assert shown['configured'] is True and [e['principal'] for e in shown['logins']] == [None, 'alice', 'bob']
+            assert all(set(e) == {'principal', 'kind', 'state', 'expires_at', 'days_left', 'warning', 'checked_at'}
+                       for e in shown['logins'])
+            assert {e['warning'] for e in shown['logins']} == {3}
+            assert (await get('/vault/logins', viewer)).status_code == 403
+            # Every role sees that something needs attention, not whose login it is.
+            status = (await get('/vault/status', viewer)).json()['logins']
+            assert status == {'soonest_days': 2, 'expired': 0, 'warnings': 3, 'refused': 0, 'unknown': 0}
+        for detail in (d for _, d in a.audit(KIND)):
+            assert all(AUDIT_EXPORT[k](v) for k, v in detail.items())       # shown on the audit page

@@ -194,7 +194,7 @@ async def test_without_a_vault_the_status_says_not_configured(tmp_path):
     async with plane(tmp_path, None) as p:
         data = (await p.status()).json()
         assert data == {'state': 'not_configured', 'backend': None, 'address': None, 'version': None,
-                        'management': False, 'session': None, 'kill_switch': None}
+                        'management': False, 'session': None, 'kill_switch': None, 'logins': None}
         assert (await p.sign_in(User('x', 'userpass-dashboard', '', Codes('A' * 32)))).json() == \
             {'error': 'not_configured'}
 

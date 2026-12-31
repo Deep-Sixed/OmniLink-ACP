@@ -150,7 +150,7 @@ def main() -> None:
     parser.add_argument("--vault", type=Path, metavar="FILE",
                         help="the operator's vault file (OmniLink Vault, phase 5): {\"vault\": {...}}, the backend "
                              "address, pinned CA and AppRole files; enables vault credential references "
-                             "(read once, at start; no connection until a call needs it)")
+                             "(read once, at start). The stored logins' expiry is checked at start and every hour")
     parser.add_argument("--secrets-port", type=port, metavar="PORT",
                         help="serve the secrets API for principals (OmniLink Vault, phase 5c.1) on its own "
                              "listener; needs --vault. Never the data port, never the public route")
@@ -372,6 +372,11 @@ def main() -> None:
             if secrets_socket is not None:
                 from .secrets_api import serve as serve_secrets
                 planes.append(asyncio.create_task(serve_secrets(runtime, secrets_socket, http_tls, guard=guard)))
+            watching = None
+            if args.vault is not None:
+                # Not one of the planes: it never ends, and never stops the gateway.
+                from .vault_expiry import shared as vault_logins
+                watching = asyncio.create_task(vault_logins(runtime).watch(), name="omnilink-vault-logins")
             stopping = asyncio.create_task(guard.stopping.wait())
             try:
                 done, _ = await asyncio.wait([*planes, stopping], return_when=asyncio.FIRST_COMPLETED)
@@ -379,7 +384,7 @@ def main() -> None:
                     task.result()          # a listener that failed stops the gateway
             finally:
                 # On a signal too, so that no listener takes calls while another is still stopping.
-                for task in [*planes, stopping]:
+                for task in [*planes, stopping, *([watching] if watching is not None else [])]:
                     task.cancel()
                 # With the listeners, not after them: they end their sessions, and a call in one
                 # would be recorded as cancelled by its caller.

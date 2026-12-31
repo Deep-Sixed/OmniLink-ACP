@@ -42,6 +42,8 @@ ALLOWED_DETAIL_KEYS = frozenset({
     "vault_interface",
     # 5c.4: the held operation (its id) an approval decision or a release concerned.
     "vault_approval",
+    # A stored login that expires soon: when (a time, nothing of the login itself).
+    "vault_expires",
 })
 MAX_DETAIL_VALUE = 200
 MAX_DETAIL_BYTES = 2048

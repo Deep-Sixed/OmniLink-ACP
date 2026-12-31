@@ -1,0 +1,298 @@
+"""OmniLink Vault: when the stored AppRole logins expire, and warnings before they do.
+
+A login is the ``role_id`` and ``secret_id`` with which the gateway, or OmniLink for a
+principal, signs in to the backend. The ``secret_id`` expires (32 days as
+``vault_admin.py`` sets it up), and then every sign-in is refused. This module asks the
+backend when, for the gateway's login and for each principal's, and warns with 14, 7, 3
+and 1 day left. It never issues, replaces or revokes a login.
+
+- **As the login itself.** Each check signs in with the login and looks up that same
+  login, the one right ``vault_admin.py`` gives each role over its own logins. Without it
+  (a backend set up earlier) the expiry is unknown, and nothing else changes.
+- **Apart from everything else.** A check has its own connection and token. It never uses
+  or drops the token real calls use, and its failure never makes them back off.
+- **Once per warning.** Each step is logged and audited once for one login and expiry. The
+  audit log is the memory, so a restart does not repeat it.
+- **Nothing sensitive.** No ``secret_id``, ``role_id``, accessor, token or backend error
+  body is kept, logged, audited or returned: only whose login it is, a state and a time.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from . import vault
+from .vault import _SEGMENT, VaultConfig, VaultError, _secret_file
+
+_log = logging.getLogger("omnilink.vault")
+
+DAY = 86400
+#: Days left at which to warn, each once.
+STEPS = (14, 7, 3, 1)
+INTERVAL = 3600.0               # between checks
+RETRY = 300.0                   # sooner, after the backend was sealed or unreachable
+#: ``ok`` (the expiry is known), ``no_expiry``, or why this check did not learn it.
+STATES = ("ok", "no_expiry", "pending", "no_permission", "refused", "sealed", "unavailable", "unreadable",
+          "suspended")
+KIND = "vault.login_expiring"
+
+
+@dataclasses.dataclass(frozen=True)
+class Login:
+    """A stored login: whose it is, and the client configuration that signs in with it."""
+    principal: str | None       # None: the gateway's own
+    kind: str                   # gateway, agents or services
+    config: VaultConfig
+    suspended: bool = False
+
+    @property
+    def who(self) -> str:
+        return "the gateway" if self.principal is None else f"principal {self.principal!r}"
+
+
+@dataclasses.dataclass(frozen=True)
+class Found:
+    state: str
+    expires: float | None = None        # epoch seconds, from the last check that learned it
+    checked: float | None = None        # when it was learned
+    file: tuple | None = None           # which file it was learned for, so a replaced one is not mistaken for it
+
+
+class _Failed(Exception):
+    def __init__(self, state: str):
+        super().__init__(state)
+        self.state = state
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _epoch(value: object) -> float | None:
+    """An RFC 3339 time from the backend; None for its zero time (no expiry)."""
+    if not isinstance(value, str):
+        raise _Failed("unavailable")
+    if value.startswith("0001-"):
+        return None
+    try:
+        when = datetime.fromisoformat(re.sub(r"\.\d+", "", value).replace("Z", "+00:00"))
+    except ValueError:
+        raise _Failed("unavailable") from None
+    if when.tzinfo is None:
+        raise _Failed("unavailable")
+    return when.timestamp()
+
+
+async def look_up(config: VaultConfig) -> float | None:
+    """When this login expires, or None if it does not. One sign-in and one lookup, on a
+    connection of their own, within one deadline. Raises _Failed with a state."""
+    try:
+        role_id = _secret_file(config.role_id_file)
+        secret_id = _secret_file(config.secret_id_file)
+        client = vault.VaultClient(config)
+    except OSError:                         # the login's files, or the pinned CA
+        raise _Failed("unreadable") from None
+
+    async def run() -> float | None:
+        response = await client._request("POST", f"/v1/auth/{config.approle_mount}/login",
+                                         body={"role_id": role_id, "secret_id": secret_id})
+        if response.status_code == 503:
+            raise _Failed("sealed")
+        if response.status_code in (400, 401, 403):
+            raise _Failed("refused")        # expired, revoked, or the role is gone
+        if response.status_code != 200:
+            raise _Failed("unavailable")
+        try:
+            auth = response.json()["auth"]
+            token, role = auth["client_token"], auth["metadata"]["role_name"]
+        except (ValueError, KeyError, TypeError):
+            raise _Failed("unavailable") from None
+        if not isinstance(token, str) or not isinstance(role, str) or not _SEGMENT.fullmatch(role) \
+                or role in (".", ".."):
+            raise _Failed("unavailable")
+        response = await client._request("POST", f"/v1/auth/{config.approle_mount}/role/{role}/secret-id/lookup",
+                                         token=token, body={"secret_id": secret_id})
+        if response.status_code == 403:
+            raise _Failed("no_permission")
+        if response.status_code == 503:
+            raise _Failed("sealed")
+        if response.status_code != 200:
+            raise _Failed("unavailable")
+        try:
+            return _epoch(response.json()["data"]["expiration_time"])
+        except (ValueError, KeyError, TypeError):
+            raise _Failed("unavailable") from None
+
+    try:
+        return await asyncio.wait_for(run(), config.timeout_seconds)
+    except (TimeoutError, VaultError):
+        raise _Failed("unavailable") from None
+    finally:
+        await client.aclose()
+
+
+def step(days_left: float) -> int | None:
+    """The warning step reached: the smallest of STEPS not below the days left, 0 once
+    expired, or None while no warning is due."""
+    if days_left <= 0:
+        return 0
+    return min((s for s in STEPS if days_left <= s), default=None)
+
+
+class Logins:
+    """What is known of every stored login's expiry, for one runtime."""
+
+    def __init__(self, runtime: Any, *, wall: Callable[[], float] = time.time):
+        self.runtime = runtime
+        self._wall = wall
+        self._found: dict[str | None, Found] = {}
+        self._warned: dict[str | None, tuple[str, int]] = {}
+
+    def stored(self) -> list[Login]:
+        """The gateway's login, then each principal's. A suspended principal's is listed
+        and not used: suspended means OmniLink does not sign in as it."""
+        config = vault.current()
+        if config is None:
+            return []
+        config = dataclasses.replace(config, management=None)
+        switch = self.runtime.store.query_one("SELECT suspended FROM vault_switch WHERE id = 1")
+        stopped = switch is None or bool(switch["suspended"])
+        found = [Login(None, "gateway", config)]
+        for row in self.runtime.store.query(
+                "SELECT v.*, p.enabled FROM vault_identities v JOIN principals p ON p.id = v.principal_id"
+                " ORDER BY v.principal_id"):
+            found.append(Login(row["principal_id"], row["mount"].removeprefix("approle-"), dataclasses.replace(
+                config, approle_mount=row["mount"], role_id_file=row["role_id_file"],
+                secret_id_file=row["secret_id_file"]),
+                suspended=stopped or bool(row["suspended"]) or not row["enabled"]))
+        return found
+
+    # -- checking ------------------------------------------------------------------------------------------------
+
+    async def check(self) -> bool:
+        """Check every login once, one at a time, and warn where a step is reached.
+        Whether the backend answered for all of them."""
+        answered = True
+        logins = await asyncio.to_thread(self.stored)
+        found: dict[str | None, Found] = {}
+        for login in logins:
+            before, file = self._found.get(login.principal), _file(login.config.secret_id_file)
+            if before is None or before.file != file:
+                before = Found("pending")
+            if login.suspended:
+                now = dataclasses.replace(before, state="suspended", file=file)
+            else:
+                try:
+                    expires = await look_up(login.config)
+                    now = Found("ok" if expires is not None else "no_expiry", expires, self._wall(), file)
+                except _Failed as exc:
+                    # What was learned earlier for the same login still holds.
+                    now = dataclasses.replace(before, state=exc.state, file=file)
+                    answered = answered and exc.state not in ("sealed", "unavailable")
+            found[login.principal] = now
+            # At once, so that one slow login does not hold back what is known of the others.
+            self._found[login.principal] = now
+            if now.expires is not None and not login.suspended:
+                await asyncio.to_thread(self._warn, login, now.expires)
+        self._found = found
+        return answered
+
+    def _warn(self, login: Login, expires: float) -> None:
+        left = (expires - self._wall()) / DAY
+        reached = step(left)
+        if reached is None:
+            return
+        stamp = _iso(expires)
+        said = self._warned.get(login.principal) or self._last_warned(login.principal)
+        if said is not None and said[0] == stamp and said[1] <= reached:
+            self._warned[login.principal] = said
+            return
+        self._warned[login.principal] = (stamp, reached)
+        if reached == 0:
+            _log.warning("the vault login of %s expired on %s; replace it", login.who, stamp)
+        else:
+            _log.warning("the vault login of %s expires within %d day%s, on %s; replace it before then",
+                         login.who, reached, "" if reached == 1 else "s", stamp)
+        try:
+            self.runtime.registry.audit.record(KIND, principal_id=login.principal, vault_reason=f"days_{reached}",
+                                               vault_expires=stamp)
+        except Exception as exc:            # the warning was logged; it is not worth stopping for
+            _log.warning("the vault login warning could not be audited (%s)", type(exc).__name__)
+
+    def _last_warned(self, principal: str | None) -> tuple[str, int] | None:
+        row = self.runtime.store.query_one(
+            "SELECT detail FROM audit_events WHERE kind = ? AND principal_id IS ? ORDER BY id DESC LIMIT 1",
+            (KIND, principal))
+        if row is None:
+            return None
+        detail = json.loads(row["detail"])
+        try:
+            return detail["vault_expires"], int(detail["vault_reason"].removeprefix("days_"))
+        except (KeyError, ValueError, AttributeError):
+            return None
+
+    async def watch(self) -> None:
+        """Check now and then every hour, until cancelled. Never fails: expiry is
+        advice, and must not stop the gateway."""
+        while True:
+            answered = False
+            try:
+                answered = await self.check()
+            except Exception as exc:
+                _log.warning("the vault logins could not be checked (%s)", type(exc).__name__)
+            await asyncio.sleep(INTERVAL if answered else RETRY)
+
+    # -- showing -------------------------------------------------------------------------------------------------
+
+    def view(self) -> list[dict]:
+        """Each login, for the Health page: whose, its state, expiry and days left. No
+        network I/O: what the last check learned."""
+        now = self._wall()
+        shown = []
+        for login in self.stored():
+            found = self._found.get(login.principal, Found("pending"))
+            left = None if found.expires is None else (found.expires - now) / DAY
+            shown.append({
+                "principal": login.principal, "kind": login.kind, "state": found.state,
+                "expires_at": None if found.expires is None else _iso(found.expires),
+                "days_left": None if left is None else max(0, int(left)),
+                "warning": None if left is None else step(left),
+                "checked_at": None if found.checked is None else _iso(found.checked)})
+        return shown
+
+    def summary(self) -> dict | None:
+        """For the status strip, which every role sees: the soonest expiry and how many
+        logins need attention or are unknown. Never whose. None: no vault."""
+        logins = self.view()
+        if not logins:
+            return None
+        active = [e for e in logins if e["state"] != "suspended"]
+        known = [e["days_left"] for e in active if e["days_left"] is not None]
+        return {"soonest_days": min(known, default=None),
+                "expired": sum(e["warning"] == 0 for e in active),
+                "warnings": sum(e["warning"] is not None for e in active),
+                "refused": sum(e["state"] == "refused" for e in active),
+                "unknown": sum(e["expires_at"] is None and e["state"] != "no_expiry" for e in active)}
+
+
+def _file(path: str) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return path, st.st_ino, st.st_mtime_ns
+
+
+def shared(runtime: Any) -> Logins:
+    """The runtime's one Logins: the watcher fills it and the dashboard reads it."""
+    found = getattr(runtime, "_vault_logins", None)
+    if found is None:
+        found = runtime._vault_logins = Logins(runtime)
+    return found

@@ -343,3 +343,33 @@ async def test_membership_is_read_and_synced_from_the_access_page(backend, tmp_p
         members = s.api('GET', 'identity/group/name/g-qg-ro')['data'].get('member_entity_ids') or []
         assert entity in members
         assert not [m for m in c.messages if 'pageerror' in m]
+
+
+@browser_test
+async def test_the_health_page_and_strip_show_when_stored_logins_expire(backend, tmp_path):  # noqa: F811
+    from omnilink.vault_expiry import DAY, shared
+    async with console(tmp_path, backend.config(backend.owner)) as c:
+        logins, clock = shared(c.runtime), [0.0]
+        logins._wall = lambda: clock[0]
+        await c.sign_in(c.setup.tokens['admin'])
+        await c.go('vault-health')
+        row = '#vault-logins [data-login="gateway"]'
+        assert 'Unknown' in await c.page.inner_text(row) and 'Not checked yet' in await c.page.inner_text(row)
+        assert await c.page.locator('#health-vault-logins').count() == 0        # nothing needs attention
+        await logins.check()
+        expires = logins._found[None].expires
+        for left, text, warning, strip in ((20.5, '20 days left', 'null', None), (6.5, '6 days left', '7', '6 days left'),
+                                           (0.5, 'less than a day left', '1', 'less than a day left'),
+                                           (-1, 'Expired', '0', 'Expired')):
+            clock[0] = expires - left * DAY
+            await c.page.reload()
+            await c.sign_in(c.setup.tokens['admin'])
+            await c.go('vault-health')
+            shown = await c.page.inner_text(row)
+            assert text in shown and logins.view()[0]['expires_at'][:10] in shown
+            assert await c.page.get_attribute(row, 'data-warning') == warning
+            if strip is None:
+                assert await c.page.locator('#health-vault-logins').count() == 0
+            else:
+                assert await c.page.text_content('#health-vault-logins .value') == strip
+        assert not [m for m in c.messages if 'pageerror' in m]

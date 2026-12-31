@@ -240,7 +240,11 @@ AUDIT_EXPORT: dict[str, Callable[[Any], bool]] = {
     "confirmed": lambda v: isinstance(v, bool),
     # OmniLink Vault (5b): why a management session ended, or a sign-in was refused.
     "vault_reason": _enum(("signed_out", "replaced", "expired", "binding", "policy", "renew_failed", "stopped",
-                           "denied", "sealed", "unavailable", "invalid", "rate_limited", "not_configured")),
+                           "denied", "sealed", "unavailable", "invalid", "rate_limited", "not_configured",
+                           # A stored login's expiry: the warning step reached, in days.
+                           "days_14", "days_7", "days_3", "days_1", "days_0")),
+    "vault_expires": lambda v: isinstance(v, str) and bool(
+        re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", v)),
     # 5b.2: which secret was written, deleted or revealed (a path, never a value).
     "vault_mount": _enum(("secret", "human")),
     "vault_path": lambda v: isinstance(v, str) and len(v) <= 512 and all(
@@ -679,6 +683,7 @@ class Management:
             # files; no management session needed.
             ("GET", "/vault/bindings", "metadata.read", self.vault_bindings),
             ("GET", "/vault/health", "metadata.read", self.vault_health),
+            ("GET", "/vault/logins", "metadata.read", self.vault_logins),
             ("GET", "/vault/backend", "metadata.read", self.vault_backend),
             # The Access page and held operations (5c.4): read without a session; group
             # membership through the owner's management session.
@@ -1023,7 +1028,7 @@ class Management:
         manager = self._vault()
         if manager is None:
             return {"state": "not_configured", "backend": None, "address": None, "version": None,
-                    "management": False, "session": None, "kill_switch": None}, None
+                    "management": False, "session": None, "kill_switch": None, "logins": None}, None
         status = await manager.status()
         session = await manager.current(request.headers.get(SESSION_HEADER), identity.id, binding)
         # The kill switch (5c.4), shown to every role; a missing row reads as engaged.
@@ -1031,11 +1036,13 @@ class Management:
                                          "SELECT suspended FROM vault_switch WHERE id = 1")
         admin = manager.available and allowed(identity, "write")
         management = manager.config.management
+        from .vault_expiry import shared as logins
         return {**status, "backend": manager.config.backend, "address": manager.config.address,
                 "management": admin, "session": None if session is None else manager.view(session),
                 "projects": list(management.projects) if admin else [],
                 "reveal": bool(admin and management.reveal),
-                "kill_switch": True if switch is None else bool(switch["suspended"])}, None
+                "kill_switch": True if switch is None else bool(switch["suspended"]),
+                "logins": await asyncio.to_thread(logins(self.runtime).summary)}, None
 
     async def vault_sign_in(self, request: Request, identity: AdminIdentity, binding, body):
         from .vault_management import ManagementError
@@ -1164,6 +1171,14 @@ class Management:
         config = vault.current()
         path = config.management.health_file if config is not None and config.management is not None else None
         return await asyncio.to_thread(read_health, path), None
+
+    async def vault_logins(self, request: Request, identity: AdminIdentity, binding, body):
+        """When each stored login expires, as last checked (``vault_expiry``)."""
+        from . import vault
+        from .vault_expiry import shared
+        if vault.current() is None:
+            return {"configured": False, "logins": []}, None
+        return {"configured": True, "logins": await asyncio.to_thread(shared(self.runtime).view)}, None
 
     async def vault_backend(self, request: Request, identity: AdminIdentity, binding, body):
         from .vault_management import ca_fingerprints

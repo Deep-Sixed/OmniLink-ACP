@@ -104,8 +104,23 @@ def manager_policy(projects: list[str]) -> str:
     return text
 
 
-RUNTIME_POLICY = ('# omnilink-runtime: the gateway reads its own upstream credentials, nothing else\n'
-                  'path "omnilink/data/*" {\n  capabilities = ["read"]\n}\n')
+def login_lookup(mount: str, role: str) -> str:
+    """The one right a role has over its own logins: ask when the one it holds expires
+    (the caller must send that secret_id). Never to issue, list or destroy one."""
+    return f'path "auth/{mount}/role/{role}/secret-id/lookup" {{\n  capabilities = ["update"]\n}}\n'
+
+
+RUNTIME_POLICY = ('# omnilink-runtime: the gateway reads its own upstream credentials, and when its own\n'
+                  '# login expires, nothing else\n'
+                  'path "omnilink/data/*" {\n  capabilities = ["read"]\n}\n'
+                  + login_lookup('approle-omnilink', 'omnilink'))
+
+
+def login_policy(kind: str, ident: str) -> str:
+    """login-<kind>-<id>: a principal's own policy, for its own role only."""
+    return (f'# login-{kind}-{ident}: when its own login expires, nothing else (vault_admin.py add-principal)\n'
+            + login_lookup(f'approle-{kind}', ident))
+
 
 SNAPSHOT_POLICY = ('# snapshot: the backup job takes Raft snapshots, and reads whether a share rotation\n'
                    '# is in progress (so it never labels a snapshot with the wrong generation)\n'
@@ -144,6 +159,10 @@ def lint(name: str, text: str) -> list[str]:
             problems.append(f'{name}: "{path}" uses a template other than the principal marker')
             continue
         if path in _ALLOWED_GLOBS:
+            continue
+        # A principal's policy on its own login (login_policy), and only its own.
+        if (m := re.fullmatch(r'auth/approle-(agents|services)/role/([a-z0-9-]+)/secret-id/lookup', path)) \
+                and name == f'login-{m.group(1)}-{m.group(2)}':
             continue
         if _GLOBAL.match(path):
             problems.append(f'{name}: global wildcard path "{path}"')
@@ -258,8 +277,9 @@ def add_principal(c: Client, kind: str, ident: str) -> None:
         raise SystemExit('usage: add-principal agents|services ID (lower-case letters, digits, hyphens)')
     mount = f'approle-{kind}'
     accessor = ensure_auth(c, mount, 'approle')
+    put_policy(c, f'login-{kind}-{ident}', login_policy(kind, ident))
     c.ok('POST', f'auth/{mount}/role/{ident}', {
-        'token_policies': ['default'], 'token_ttl': '15m', 'token_max_ttl': '1h',
+        'token_policies': ['default', f'login-{kind}-{ident}'], 'token_ttl': '15m', 'token_max_ttl': '1h',
         'secret_id_ttl': '2160h', 'secret_id_num_uses': 0, 'token_type': 'service'}, f'role {ident}')
     role_id = _data(c.ok('GET', f'auth/{mount}/role/{ident}/role-id'))['role_id']
     entity_name = f'principal-{ident}'
@@ -282,7 +302,8 @@ def add_principal(c: Client, kind: str, ident: str) -> None:
                                                                 'mount_accessor': accessor,
                                                                 'custom_metadata': markers}, 'alias marker')
     print(f'principal {ident} ({kind}): role on {mount}/, entity {entity_name} ({entity})')
-    print('  token_policies = [default]: projects are granted only through g-* group membership,')
+    print(f'  token_policies = [default, login-{kind}-{ident}]: the second only shows it when its own login')
+    print('  expires; projects are granted only through g-* group membership,')
     print('  and only to this marked principal alias (a non-principal in a g-* group gets nothing)')
     print('  secret_id: issued in phase 5 for the OmniLink gateway; not created here')
 
