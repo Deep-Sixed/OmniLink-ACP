@@ -459,9 +459,10 @@ After `add-project`, add the project to `management.projects` and restart the ga
 
 ### Replace logins before they expire
 
-The gateway's login and each agent's last 32 days. `vault_admin.py` asks for 90, but the
-backend's own default limit (`max_lease_ttl`, 768 hours) is lower and applies. OmniLink does
-not warn you before a login expires, so set a reminder. To see when the
+The gateway's login and each agent's last 32 days (768 hours, both backends' default
+`max_lease_ttl`). This is separate from the tokens issued at each sign-in, which last minutes
+and renew by themselves. OmniLink does not warn you before a login expires, so set a
+reminder. To see when the
 gateway's login expires:
 
 ```sh
