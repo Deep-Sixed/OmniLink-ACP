@@ -236,6 +236,18 @@ async def test_after_a_long_stop_only_the_step_reached_is_said_and_a_new_login_s
         assert len(said) == 2 and 'within 14 days' in said[1]
 
 
+async def test_of_several_logins_the_strip_goes_by_the_most_urgent(server, tmp_path):  # noqa: F811
+    async with api(server, tmp_path) as a:
+        for who, role, hours in (('alice', 'claude-code', 240), ('bob', 'backup-job', 12)):
+            mount, role_id, _ = server.logins[who]
+            issued = server.api('POST', f'auth/{mount}/role/{role}/secret-id', {'ttl': f'{hours}h'})['data']['secret_id']
+            a.access.set_identity(who, mount, role_id, issued, set_by='test')
+        logins = Logins(a.runtime)
+        assert await logins.check() is True
+        assert {who: e['warning'] for who, e in _by(logins).items()} == {None: None, 'alice': 14, 'bob': 1}
+        assert logins.summary() == {'soonest_days': 0, 'step': 1, 'expired': 0, 'warnings': 2, 'refused': 0, 'unknown': 0}
+
+
 @contextlib.contextmanager
 def _audit_down(runtime):
     """The database refuses the audit record; what the log holds can still be read."""

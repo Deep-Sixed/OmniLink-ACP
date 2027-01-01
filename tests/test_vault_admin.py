@@ -108,15 +108,111 @@ def test_the_monitor_finds_no_problem_in_a_backend_as_it_is_set_up(configured, m
 def test_the_monitor_reports_a_policy_in_place_widened_to_the_logins(configured, monitor, name):
     """The product's own policies too: they can be edited, and every login has ``default``."""
     server, _ = configured
-    if name not in server.api('LIST', 'sys/policies/acl')['data']['keys']:
-        assert name == 'default-ceiling' and server.backend == 'openbao'        # HashiCorp Vault's only
-        return
-    was = server.api('GET', f'sys/policies/acl/{name}')['data']['policy']
+    there = name in server.api('LIST', 'sys/policies/acl')['data']['keys']
+    # Only HashiCorp Vault ships a default-ceiling; anyone who may write policies can add one to OpenBao.
+    assert there or (name == 'default-ceiling' and server.backend == 'openbao')
+    was = server.api('GET', f'sys/policies/acl/{name}')['data']['policy'] if there else ''
     server.api('PUT', f'sys/policies/acl/{name}', {
         'policy': was + '\npath "auth/approle-agents/role/demo/secret-id" { capabilities = ["update"] }\n'})
     try:
         (found,) = monitor()
         assert found.startswith(f'{name}: "auth/approle-agents/role/demo/secret-id"')
     finally:
+        if there:
+            server.api('PUT', f'sys/policies/acl/{name}', {'policy': was})
+        else:
+            server.api('DELETE', f'sys/policies/acl/{name}')
+    assert monitor() == []
+
+
+ISSUE = 'auth/approle-agents/role/demo/secret-id'
+WRITE = '{ capabilities = ["create", "update"] }'
+#: Ways to write a policy that give a login the right to issue logins, or to change policies.
+SPELLINGS = {
+    'plain': f'path "{ISSUE}" {WRITE}',
+    'no space': f'path"{ISSUE}"{WRITE}',
+    'the word in quotes': f'"path" "{ISSUE}" {WRITE}',
+    'a comment between': f'path /* "sys/x" */ "{ISSUE}" {WRITE}',
+    'a line comment between': f'path # {{\n"{ISSUE}" {WRITE}',
+    'after a comma': f'path "sys/x" {{ capabilities = ["read"] }}, path "{ISSUE}" {WRITE}',
+    'after a name': f'name = "x"\npath "{ISSUE}" {WRITE}',
+    'a slash first': f'path "/{ISSUE}" {WRITE}',
+    'escaped, u': f'path "{ISSUE}" {WRITE}'.replace('auth', '\\u0061uth'),
+    'escaped, x': f'path "{ISSUE}" {WRITE}'.replace('auth', '\\x61uth'),
+    'escaped, octal': f'path "{ISSUE}" {WRITE}'.replace('auth', '\\141uth'),
+    'a glob without a slash': f'path "auth*" {WRITE}',
+    'a short glob': f'path "a*" {WRITE}',
+    'everything': f'path "*" {WRITE}',
+    'any mount type': f'path "+/approle-agents/role/demo/secret-id" {WRITE}',
+    'any mount type, glob': f'path "+/approle-agents/*" {WRITE}',
+    'any of each': f'path "+/+/role/+/secret-id" {WRITE}',
+    'the older way': f'path "{ISSUE}" {{ policy = "write" }}',
+    'JSON': '{"path": {"%s": {"capabilities": ["update"]}}}' % ISSUE,
+    'JSON, a list': '{"path": [{"%s": {"capabilities": ["update"]}}]}' % ISSUE,
+    'JSON, escaped': '{"path": {"\\u0061uth/%s": {"capabilities": ["update"]}}}' % ISSUE.removeprefix('auth/'),
+    'JSON, a key twice': '{"path": {"%s": {"capabilities": ["update"]}}, "path": {"sys/x": {"capabilities": ["read"]}}}'
+                         % ISSUE,
+    'behind a string that ends later': 'path "x${" {} # }" {} path "%s" %s' % (ISSUE, WRITE),
+    'JSON, a comment after': '{"path": {"%s": {"capabilities": ["update"]}}} # x' % ISSUE,
+    'policies': f'path "sys/policies/acl/*" {WRITE}',
+    'policies, one': f'path "/sys/policies/acl/default" {WRITE}',
+    'policies, any': f'path "sys/+/acl/default" {WRITE}',
+    'policies, the older way': 'path "sys/policies/acl/*" { policy = "write" }',
+    'policies, both ways': 'path "sys/policies/acl/*" { capabilities = ["read"] policy = "write" }',
+    'policies, the older path': f'path "sys/policy/default" {WRITE}',
+}
+
+
+@pytest.mark.parametrize('form', SPELLINGS)
+def test_a_policy_that_gives_too_much_is_reported_however_it_is_written(configured, form):
+    """The backend itself says that the policy gives the right. The check must then report it
+    under every name, and the same text is refused before it is written."""
+    server, c = configured
+    text = SPELLINGS[form]
+    server.api('PUT', 'sys/policies/acl/spelling', {'policy': text})
+    try:
+        token = server.api('POST', 'auth/token/create', {'policies': ['spelling'], 'ttl': '60s'})['auth']['client_token']
+        paths = [ISSUE, 'sys/policies/acl/default', 'sys/policy/default']
+        given = server.api('POST', 'sys/capabilities', {'token': token, 'paths': paths})['data']
+        assert any('update' in given[path] for path in paths), given
+        read_back = server.api('GET', 'sys/policies/acl/spelling')['data']['policy']
+    finally:
+        server.api('DELETE', 'sys/policies/acl/spelling')
+    for name in ('default', 'default-ceiling', 'omnilink-runtime', 'omnilink-manager', 'monitor', 'snapshot',
+                 'login-agents-demo', 'p-web-ro', 'anything'):
+        assert va.lint(name, text) and va.lint(name, read_back), name
+
+
+@pytest.mark.parametrize('name, form', [('default', 'a glob without a slash'), ('login-agents-demo', 'JSON'),
+                                        ('omnilink-runtime', 'policies'), ('snapshot', 'a short glob')])
+def test_the_monitor_reports_other_spellings_in_place(configured, monitor, name, form):
+    server, _ = configured
+    was = server.api('GET', f'sys/policies/acl/{name}')['data']['policy']
+    server.api('PUT', f'sys/policies/acl/{name}', {
+        'policy': SPELLINGS[form] if form == 'JSON' else f'{was}\n{SPELLINGS[form]}\n'})
+    try:
+        (found,) = monitor()
+        assert found.startswith(f'{name}: ')
+    finally:
         server.api('PUT', f'sys/policies/acl/{name}', {'policy': was})
     assert monitor() == []
+
+
+@pytest.mark.parametrize('text', [
+    'path "x/y" { capabilities = ["read"] } foo "z" {}', 'path "x/y" { capabilities = ["read"]', 'path "x/y',
+    'path = { "x/y" = {} }', 'Path "x/y" {}', 'path <<X\nx/y\nX\n{}', 'path "x/${"y"}" {}', "path 'x/y' {}", '/* path',
+    '{"path": []}', '{"path": {"x/y": []}}', '{"Path": {}}', '{"path": {}', '{' * 100000, '\ufeffpath "x/y" {}'])
+def test_a_policy_that_cannot_be_read_in_full_is_reported_and_not_passed_over(text):
+    for name in ('default', 'login-agents-demo', 'anything'):
+        (found,) = va.lint(name, text)
+        assert found.startswith(f'{name}: cannot be checked (')
+
+
+def test_a_policy_that_gives_nothing_of_the_kind_is_not_reported():
+    assert va.lint('default', '') == [] == va.lint('x', '# path "auth/*" { capabilities = ["update"] }\n')
+    for path in ('auth/token/lookup-self', 'cubbyhole/*', 'identity/entity/id/{{identity.entity.id}}', 'sys/tools/hash/*',
+                 'identity/oidc/provider/+/authorize', 'approle/x', 'au', 'sys/policies/password/x'):
+        assert va.lint('default', f'path "{path}" {{ capabilities = ["update"] }}') == [], path
+    for name in ('monitor', 'omnilink-manager'):                    # reading policies is not changing them
+        assert va.lint(name, 'path "sys/policies/acl/*" { capabilities = ["read", "list"] }') == []
+    assert va.lint('x', '{"path": {"sys/health": {"capabilities": ["read"]}}}') == []

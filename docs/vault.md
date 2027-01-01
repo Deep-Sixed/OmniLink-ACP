@@ -493,7 +493,14 @@ What this cannot do:
 - The backend gives its time in whole seconds, so the time left is right to within a few
   seconds.
 - Only a direct connection to the backend is supported, as this guide sets it up. Through a
-  proxy, a load balancer or a cache the time is not trusted, and the time left reads Unknown.
+  proxy, a load balancer or a cache that says so in its answers (`Via` or `Age`), the time is not
+  trusted and the time left reads Unknown. One that does not say so cannot be told from the
+  backend: if it puts its own time on the answers, that time is believed, and a wrong clock there
+  makes warnings early or late.
+- A login that expires while the backend has been out of reach for more than 24 hours gets no
+  "expired" warning afterwards. The page shows that it is refused.
+- A warning can be given a second time if the audit log refuses its record, the login is replaced
+  meanwhile, and the old one is then put back. None is lost by that.
 - HashiCorp Vault may still accept a login for up to a minute after its expiry. OmniLink says
   it has expired from the time of the expiry.
 
@@ -565,3 +572,6 @@ rm -f ~/.vault-token
 
 [`monitor.py`](../deploy/openbao/monitor/monitor.py) can check the backend on a schedule; its
 settings are at the top of the file. It expects the `/srv/openbao` layout used here.
+With `--full` it also reports every policy that reaches AppRole logins beyond a login's own
+lookup, that can change policies, or that it cannot read in full. It reads the policies, not
+which of them a role has, and it does not check the one named `admin`.

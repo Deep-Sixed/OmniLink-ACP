@@ -142,7 +142,7 @@ MONITOR_POLICY = ('# monitor: read-only checks for the local monitor (membership
                   'path "sys/auth" {\n  capabilities = ["read"]\n}\n')
 
 # Global wildcard paths: forbidden in every policy except the administrator's.
-_GLOBAL = re.compile(r'^(\*|\+|[^/]+/\*|[^/]+/\+.*|(secret|human|omnilink)/(data|metadata|delete|destroy|undelete)/[*+].*'
+_GLOBAL = re.compile(r'^([^/]*\*|\+|\+/.*|[^/]+/\*|[^/]+/\+.*|(secret|human|omnilink)/(data|metadata|delete|destroy|undelete)/[*+].*'
                      r'|sys/.*\*|auth/.*\*|identity/[^g].*\*)$')
 _ALLOWED_GLOBS = {'identity/group/name/g-*', 'identity/entity/name/principal-*', 'identity/group/name/*',
                   'identity/entity/id/*', 'sys/policies/acl/*', 'omnilink/data/*', 'human/data/*', 'human/delete/*',
@@ -154,15 +154,122 @@ _ALLOWED_GLOBS = {'identity/group/name/g-*', 'identity/entity/name/principal-*',
 _BUILT_IN = {'default-ceiling': {'agent-registry/registration/entity-id/{{identity.entity.id}}'}}
 
 
+class _Unreadable(ValueError):
+    """A policy text that the check cannot account for in full."""
+
+
+_TOKEN = re.compile(r'(?P<skip>[ \t\r\n]+|(?:#|//)[^\n]*|/\*.*?\*/)|"(?P<string>[^"\\\n]*)"'
+                    r'|(?P<word>[A-Za-z0-9_][A-Za-z0-9_.-]*)|(?P<mark>[{}\[\]=,])', re.S)
+# Capabilities that change nothing. Any other counts as a write.
+_HARMLESS = {'deny', 'read', 'list', 'scan'}
+
+
+def _tokens(text: str) -> list[tuple[str, str]]:
+    found, at = [], 0
+    while at < len(text):
+        m = _TOKEN.match(text, at)
+        # An escape or a template expression in a string can hide where it ends or what it says.
+        if m is None or '${' in (m['string'] or ''):
+            line = text.count('\n', 0, at) + 1
+            raise _Unreadable(f'line {line} is not in the plain form this check reads')
+        if m.lastgroup != 'skip':
+            found.append((m.lastgroup, m[m.lastgroup]))
+        at = m.end()
+    return found
+
+
+def _once(pairs: list) -> dict:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise _Unreadable('a key is there twice')
+    return found
+
+
+def _rules(text: str) -> list[tuple[str, set[str] | None]]:
+    """Every path in a policy and its capabilities, None where those are not plain. The
+    backends read policies with a grammar, in HCL or JSON, with comments, escapes and more
+    than one way to write a rule. This reads the plain forms of both exactly, and raises
+    _Unreadable for all else, so that nothing in a policy goes unseen."""
+    if text.lstrip()[:1] == '{':
+        try:
+            policy = json.loads(text, object_pairs_hook=_once)
+        except (ValueError, RecursionError) as exc:
+            raise _Unreadable(str(exc) if isinstance(exc, _Unreadable) else 'not plain JSON') from None
+        paths = policy.get('path', {})
+        if policy.keys() - {'name', 'path'} or not isinstance(paths, dict) \
+                or not all(isinstance(body, dict) for body in paths.values()):
+            raise _Unreadable('not {"path": {PATH: {...}}}')
+        plain = lambda c: set(c) if isinstance(c, list) and all(isinstance(x, str) for x in c) else None
+        return [(path, None if 'policy' in body else plain(body.get('capabilities'))) for path, body in paths.items()]
+    rules, tokens = [], _tokens(text)
+    while tokens:
+        kinds, values = zip(*tokens[:3])
+        if kinds == ('word', 'mark', 'string') and values[:2] == ('name', '='):
+            del tokens[:3]
+            continue
+        if kinds != (kinds[0], 'string', 'mark') or kinds[0] == 'mark' or values[0] != 'path' or values[2] != '{':
+            raise _Unreadable(f'"{values[0]}" is not the start of a plain path rule')
+        depth = end = 0
+        for end, (kind, value) in enumerate(tokens[2:], 2):
+            depth += {'{': 1, '[': 1, '}': -1, ']': -1}.get(value, 0) if kind == 'mark' else 0
+            if depth == 0:
+                break
+        if depth:
+            raise _Unreadable(f'the rule for "{values[1]}" does not end')
+        rules.append((values[1], _capabilities(tokens[3:end])))
+        del tokens[:end + 1]
+    return rules
+
+
+def _capabilities(body: list[tuple[str, str]]) -> set[str] | None:
+    """The capabilities in a rule, if it has one plain list of them and nothing else that
+    could give any (``policy`` is an older way to)."""
+    values = [value for _, value in body]
+    if values.count('capabilities') != 1 or 'policy' in values:
+        return None
+    start = values.index('capabilities')
+    if values[start + 1:start + 3] != ['=', '['] or ']' not in values[start + 3:]:
+        return None
+    listed = body[start + 3:values.index(']', start + 3)]
+    return {value for kind, value in listed if kind == 'string'} \
+        if all(kind == 'string' or value == ',' for kind, value in listed) else None
+
+
+def _covers(path: str, *target: str) -> bool:
+    """Whether a policy path can match a request path under ``target``, whose last segment is
+    a prefix. As the backends match: ``*`` at the end stands for anything, ``+`` for one
+    segment. Any other use of them, and a template, is taken to match too."""
+    wild = path.endswith('*')
+    segments = (path[:-1] if wild else path).split('/')
+    for i, wanted in enumerate(target):
+        if i == len(segments):
+            return False
+        segment, last = segments[i], i == len(segments) - 1
+        if '+' in segment or '*' in segment or '{{' in segment:
+            if last and wild:
+                return True
+            continue
+        if last and wild and wanted.startswith(segment):
+            return True
+        if not (segment.startswith(wanted) if i == len(target) - 1 else segment == wanted):
+            return False
+    return True
+
+
 def lint(name: str, text: str) -> list[str]:
     """Problems in a policy: a global wildcard path, or a project path outside a
     project prefix. The administrator's own policy (`admin`) is exempt. `default` is the
     product's, with wildcards of its own, but every login has it: only what reaches stored
-    logins is a problem there."""
+    logins is a problem there. A policy that cannot be read in full is a problem itself."""
     if name == 'admin':
         return []
+    try:
+        rules = _rules(text)
+    except _Unreadable as exc:
+        return [f'{name}: cannot be checked ({exc}); what it allows is not known']
     problems = []
-    for path in re.findall(r'path\s+"([^"]+)"', text):
+    for path, capabilities in rules:
+        path = path.removeprefix('/')       # as the backends do
         if path in _BUILT_IN.get(name, ()):
             continue
         # The principal-only template (5c.0) is read as the segment it resolves to; any
@@ -180,8 +287,13 @@ def lint(name: str, text: str) -> list[str]:
             own = f'auth/approle-{m.group(1)}/role/{m.group(2)}/secret-id/lookup'
         if path == own:
             continue
-        if re.match(r'auth/(approle|[^/]*[+*])', path):
+        if _covers(path, 'auth', 'approle'):
             problems.append(f'{name}: "{path}" reaches AppRole logins or roles beyond looking up its own')
+            continue
+        # Who can write policies can give itself the same.
+        if (capabilities is None or not capabilities <= _HARMLESS) \
+                and (_covers(path, 'sys', 'policies', 'acl') or _covers(path, 'sys', 'policy')):
+            problems.append(f'{name}: "{path}" can change policies')
             continue
         if name == 'default':
             continue
