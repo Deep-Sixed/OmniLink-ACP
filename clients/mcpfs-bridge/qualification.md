@@ -48,8 +48,8 @@ T1 and T3 are open risks. Each agent needs its own OS user or VM, and its own pr
 
 ## Gates and results
 
-The results below are for OmniLink on MCP SDK 1. **On MCP SDK 2, G2 to G8 have passed, and G9 and G10 have not run:**
-see [MCP SDK 2](#mcp-sdk-2).
+The results below are for OmniLink on MCP SDK 1. **On MCP SDK 2, G2 to G10 have passed too:** see
+[MCP SDK 2](#mcp-sdk-2).
 
 Run on WSL 2 with Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user. Each script's header
 says what it needs.
@@ -122,8 +122,11 @@ Ubuntu 26.04, kernel 6.18 and Python 3.14, as an ordinary user, with the same bu
   the next gate started.
 - **G7** passed after them, with 80 checks and its self-test, in a WSL distribution of its own with Windows
   interoperability and drives turned off.
-- **G9 and G10 have not run** on MCP SDK 2. They need a gateway that runs this change, because the bridge and the
-  gateway's calls changed.
+- **G9 and G10** passed on 2027-01-01, in order, each with its self-test. The gateway's code was the same as at
+  `c2c6eeb`. They used a temporary OmniLink and ContextBridge 0.5.0 on loopback, with principals, sign-ins and two
+  device agents made for them. **No public address, tunnel or HTTPS was involved**, unlike on MCP SDK 1.
+  - **G9:** 23 checks read-only, then 30 with one reversible write. All 19 calls agree in the three logs.
+  - **G10:** 28 checks with Codex CLI 0.179.0 and Claude Code 2.1.348, at `a060e06`, which changes only its harness.
 - **G1** did not run again. It uses neither OmniLink nor the bridge.
 
 What failed before that:
@@ -138,14 +141,22 @@ What failed before that:
   the limit of five seconds in unmodified mcpfs: calls reached it when the machine was loaded on purpose. The previous
   version did not reach it in the same trial, but failed other checks. A STDIO upstream on FastMCP 4 took about 0.3
   seconds longer for each call there, 1.6 instead of 1.3, which leaves less room. The sequence started again from G2,
-  and each step waited for the machine to be quiet. The checks did not change.
+  and each step waited for the machine to be quiet. The checks did not change. The whole sequence, with G7, then
+  passed at `4431f57`. It was repeated because the merge of pull request 38 changed how sessions with upstreams close.
 
-The whole sequence, with G7, then passed at `4431f57`. It was repeated because the merge of pull request 38
-changed how sessions with upstreams close.
+- **G10** failed twice before it passed, and was run again in full each time:
+  - Antigravity could not start, because its account had no usage left. Claude Code took its place.
+  - Claude Code could not list or read the mount, because the harness had not named that folder to it. It does now. In
+    the same run, mcpfs did not exit within 10 seconds of its unmount. Another program's sandbox that starts while
+    the mount exists keeps a copy of it, and mcpfs runs until that sandbox ends; a trial showed this, and other
+    sandboxed work was running on the machine. That this was the cause is likely, but was not seen. The gate then ran
+    with no other agent at work, and mcpfs exited in time. The checks did not change.
 
 ## What the results do not cover
 
-- **Claude Code has not been tested.**
+- **On MCP SDK 2, no gate has used a public address, a tunnel or HTTPS.** Check that when it is deployed.
+- **Unmounting does not always end mcpfs at once.** A sandbox of another program that started in the meantime can keep
+  it running until that sandbox ends.
 - **An ordinary WSL set-up has not passed G7.** See the limits in [README.md](README.md).
 - **A gateway killed with SIGKILL records nothing more.** Calls under way then keep their authorization
   in the audit log and have no result: their outcome is unknown.
