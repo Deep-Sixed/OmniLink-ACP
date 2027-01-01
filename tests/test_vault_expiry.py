@@ -580,8 +580,10 @@ def test_any_order_of_events_gives_each_warning_once_and_records_what_was_given(
                                      " SELECT RAISE(ABORT, 'refused for a test'); END" if down else 'DROP TRIGGER audit_down')
                 story.append((event, round((current - clock[0]) / DAY, 1), down))
                 before = len(_warnings(caplog))
-                settled = logins._warn(login, current)
-                reached = step((current - clock[0]) / DAY)
+                # Now and then the backend's time is not known: nothing new is said, what is owed is recorded.
+                known = event in ('up', 'same', 'restart') or rng.random() > 0.2
+                settled = logins._warn(login, current, clock[0] if known else None)
+                reached = step((current - clock[0]) / DAY) if known else None
                 new = reached is not None and all(reached < s for s in said[current])
                 if new:
                     said[current].append(reached)

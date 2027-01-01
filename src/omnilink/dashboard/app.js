@@ -2557,16 +2557,18 @@
                        no_permission: 'Not permitted to look it up: run vault_admin.py again (configure-phase2, add-principal)',
                        refused: 'The backend refuses this login: expired or revoked', sealed: 'The backend is sealed',
                        unavailable: 'The backend did not answer', unreadable: 'The login files cannot be read',
-                       suspended: 'Suspended: not checked'};
+                       suspended: 'Suspended: not checked',
+                       no_time: 'The backend\'s time could not be read'};
 
   function loginsPanel(logins) {
     return panel('Stored logins', el('div', {class: 'muted', text: 'When the logins OmniLink signs in to the backend with ' +
       'expire, checked every hour. Replace each before then: its vault access stops when it expires. Warnings are also ' +
       'in the gateway\'s log and the audit log.'}),
       el('div', {id: 'vault-logins'}, table(['Login', 'Kind', 'Expires', 'Left', 'Last check'], logins.map((l) => {
-        const left = l.expires_at === null ? (l.state === 'no_expiry' ? 'Does not expire' : 'Unknown')
+        // The days left are the gateway's, by the backend's time: without that time they are unknown, not guessed here.
+        const left = l.state === 'no_expiry' ? 'Does not expire' : l.days_left === null ? 'Unknown'
           : l.warning === 0 ? 'Expired' : daysLeft(l.days_left);
-        const mark = l.expires_at === null && l.state !== 'no_expiry' && l.state !== 'refused' ? 'off'
+        const mark = l.days_left === null && l.state !== 'no_expiry' && l.state !== 'refused' ? 'off'
           : loginMark(l.warning, l.state === 'refused');
         return el('tr', {'data-login': l.principal === null ? 'gateway' : `principal:${l.principal}`, 'data-warning': String(l.warning)},
           el('td', {class: 'strong', text: l.principal === null ? 'The gateway' : l.principal}), el('td', {text: l.kind}),

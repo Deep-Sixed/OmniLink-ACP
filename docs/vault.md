@@ -467,6 +467,36 @@ OmniLink checks every hour when each login expires. The dashboard's Health page 
 with 14, 7, 3 and 1 day left a warning goes to the gateway's log, the audit log and the
 dashboard's status strip. Nothing is sent by email, so look at one of them.
 
+The days left are counted by the backend's clock, not by the clock of the machine OmniLink runs
+on: each check reads the backend's time from the answers that also give the expiry, and makes
+no other call for it. Setting OmniLink's clock forward or back therefore changes no warning.
+Between checks, and while the backend is sealed or does not answer, OmniLink runs that last
+reading on with a clock that cannot be set, for 24 hours at most. The Health page then still
+shows the days left, and says what the last check met.
+
+If the backend's time cannot be read, or the last reading is more than 24 hours old, the page
+shows the expiry date and Unknown for the time left. OmniLink then makes no warning, shows
+nothing in the strip for that login, writes one line to the gateway's log that says why in one
+word, and checks again every 5 minutes. A warning already made is still recorded in the audit
+log. A restarted gateway knows no time until the backend has answered once. The words in the
+log are `missing` (no `Date` on an answer), `malformed`, `repeated` (more than one),
+`intermediary` (the answer came through a proxy or from a cache), `inconsistent` (the sign-in
+and the lookup disagree) and `incompatible` (the time is before the login was made, or more
+than 5 minutes after it expired).
+
+What this cannot do:
+
+- A backend whose own clock is wrong is believed, because that clock is the one that ends the
+  login. If it runs ahead, warnings come early and the logins really do stop early. If it is
+  set back, a warning already made is neither repeated nor withdrawn. Keep the backend host's
+  clock synchronised.
+- The backend gives its time in whole seconds, so the time left is right to within a few
+  seconds.
+- Only a direct connection to the backend is supported, as this guide sets it up. Through a
+  proxy, a load balancer or a cache the time is not trusted, and the time left reads Unknown.
+- HashiCorp Vault may still accept a login for up to a minute after its expiry. OmniLink says
+  it has expired from the time of the expiry.
+
 Every dashboard role sees in the strip how many days are left, without a name; the Health
 page's list is for administrators. The Audit page, which every role can read, does name the
 client and the expiry in its warning events, as it names the client in other events.
@@ -527,6 +557,7 @@ rm -f ~/.vault-token
 | `sealed or unreachable`, exit code 78 from `omnilink vault` | As `sealed` or `unavailable`, or OmniLink itself is not reachable |
 | `unavailable` | The backend is down, the certificate does not match `server_name`, or a `secret-id` expired. After a failed login OmniLink waits 30 seconds, and up to 5 minutes, before it tries again. The gateway's log names the cause |
 | `vault credentials need the --vault file` | `omnilink` or `omnilink-admin` was run without `--vault` |
+| The Health page says Unknown for a login's time left, with its expiry date | The backend's time could not be read, or was last read more than 24 hours ago: see [Replace logins before they expire](#replace-logins-before-they-expire). The gateway's log says why |
 | `suspended` | The client is suspended or has no `vault-identity`, or everyone is suspended |
 | `not allowed` | No OmniLink grant covers the path, or the client is not in the project's backend group |
 | `approval required` | It waits for you: [step 9](#9-approve-operations) |
