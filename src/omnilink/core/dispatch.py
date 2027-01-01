@@ -47,6 +47,7 @@ import functools
 import hashlib
 import json
 import logging
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -351,11 +352,21 @@ class Dispatcher:
         the target again. The audited decision is the linearization point. Callers hand
         the call to the adapter with no further await in the core after this returns; the
         adapter task is created then and starts when the event loop next runs it, so work
-        already committed to at this point may complete after a later change."""
+        already committed to at this point may complete after a later change.
+
+        The decision is made in a thread, which neither a cancellation nor the deadline
+        stops. It is told, so that it records no dispatch once the call was given up."""
         r = prepared.request
-        decision = await self.evaluate(self.evaluator.authorize, r.principal_id, r.capability_id, r.request_id,
-                                       operation, expect=r.binding, check=check, deadline=r.deadline)
+        abandoned = threading.Event()
+        try:
+            decision = await self.evaluate(self.evaluator.authorize, r.principal_id, r.capability_id, r.request_id,
+                                           operation, expect=r.binding, check=check, abandoned=abandoned.is_set,
+                                           deadline=r.deadline)
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
         if decision is None:
+            abandoned.set()
             raise Denied("authorization exceeded the deadline")
         if not decision.allowed:
             raise Denied(decision.reason)
