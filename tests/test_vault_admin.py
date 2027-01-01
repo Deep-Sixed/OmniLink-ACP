@@ -198,6 +198,92 @@ def test_the_monitor_reports_other_spellings_in_place(configured, monitor, name,
     assert monitor() == []
 
 
+@pytest.fixture(scope='module')
+def templated(configured):
+    """A login whose identity has parts of a path in its metadata, and its policy."""
+    server, _ = configured
+    server.api('POST', 'sys/auth/templated', {'type': 'userpass'})
+    accessor = server.api('GET', 'sys/auth')['data']['templated/']['accessor']
+    server.api('POST', 'auth/templated/users/one', {'password': 'for-this-test', 'token_policies': ['templated']})
+    entity = server.api('POST', 'identity/entity', {'name': 'templated', 'metadata': {
+        'mount': 'auth/approle-agents', 'type': 'auth', 'role': 'approle-agents/role/demo', 'policies': 'sys/policies'}})
+    server.api('POST', 'identity/entity-alias', {
+        'name': 'one', 'canonical_id': entity['data']['id'], 'mount_accessor': accessor,
+        'custom_metadata': {'mount': 'auth/approle-agents'}})
+    token = server.api('POST', 'auth/templated/login/one', {'password': 'for-this-test'}, token=None)['auth']['client_token']
+    yield server, accessor, token
+    server.api('DELETE', 'sys/auth/templated')
+
+
+@pytest.mark.parametrize('path', [
+    '{{identity.entity.metadata.mount}}/role/demo/secret-id', '{{identity.entity.metadata.mount}}*',
+    '{{identity.entity.metadata.type}}/approle-agents/role/demo/secret-id',
+    '{{identity.entity.metadata.type}}/{{identity.entity.metadata.role}}/secret-id',
+    'auth/{{identity.entity.metadata.role}}/secret-id', '/{{identity.entity.metadata.mount}}/role/+/secret-id',
+    '{{identity.entity.aliases.ACCESSOR.custom_metadata.mount}}/role/demo/secret-id',
+    '{{identity.entity.metadata.policies}}/acl/default'])
+def test_a_template_that_can_stand_for_such_a_path_is_reported(templated, path):
+    """What a template stands for is not in the policy, and it can be more than one segment:
+    always on HashiCorp Vault, and on OpenBao for a policy that allows it."""
+    server, accessor, token = templated
+    text = 'path "%s" { capabilities = ["update"] }' % path.replace('ACCESSOR', accessor)
+    allow = {'allow_slashes_in_identity_templates': True} if server.backend == 'openbao' else {}
+    server.api('PUT', 'sys/policies/acl/templated', {'policy': text, **allow})
+    try:
+        given = server.api('POST', 'sys/capabilities', {
+            'token': token, 'paths': [ISSUE, 'sys/policies/acl/default']})['data']
+        assert ['update'] in (given[ISSUE], given['sys/policies/acl/default']), given
+    finally:
+        server.api('DELETE', 'sys/policies/acl/templated')
+    for name in ('default', 'default-ceiling', 'login-agents-demo', 'p-web-ro', 'anything'):
+        assert va.lint(name, text), name
+
+
+def test_the_principal_marker_is_accepted_only_where_it_belongs():
+    marker = va._segment('auth_approle_0123abcd', 'data')
+    assert va.lint('p-web-ro', f'path "secret/{marker}/web/*" {{ capabilities = ["read"] }}') == []
+    for path in (f'{marker}/web/*', f'{marker}', f'auth/{marker}/role/demo', f'sys/{marker}/acl/x', f'sys/policies/{marker}/x'):
+        assert va.lint('p-web-ro', f'path "{path}" {{ capabilities = ["update"] }}'), path
+
+
+@pytest.mark.parametrize('name', ['monitor?x', 'with space', 'a#b', 'a%41', 'a/b', 'a+b', 'a&b=c', '\u00fcber'])
+def test_the_monitor_reads_the_policy_it_names_whatever_the_name(configured, monitor, name):
+    import urllib.parse
+    server, _ = configured
+    path = 'sys/policies/acl/' + urllib.parse.quote(name)
+    server.api('PUT', path, {'policy': SPELLINGS['plain']})
+    try:
+        assert name in server.api('LIST', 'sys/policies/acl')['data']['keys']
+        (found,) = monitor()
+        assert found.startswith(f'{name}: "{ISSUE}"')
+    finally:
+        server.api('DELETE', path)
+    assert monitor() == []
+
+
+def test_a_policy_the_monitor_cannot_read_is_reported_and_hides_no_other(configured, monitor, monkeypatch):
+    server, _ = configured
+    for name in ('aa-first', 'zz-last'):
+        server.api('PUT', f'sys/policies/acl/{name}', {'policy': SPELLINGS['plain']})
+    real = va.Client.call
+
+    def call(self, method, path, *args, **kwargs):
+        if path == 'sys/policies/acl/aa-first':
+            return answer
+        return real(self, method, path, *args, **kwargs)
+    # monitor.py loads its own copy of the tool.
+    import sys
+    monkeypatch.setattr(sys.modules['vault_admin'].Client, 'call', call)
+    try:
+        for answer in ((403, {'errors': ['permission denied']}), (200, {'data': {'name': 'other', 'policy': ''}}),
+                       (200, {'data': {'name': 'aa-first'}}), (200, {})):
+            first, last = monitor()
+            assert first == f"policy 'aa-first': could not be read (HTTP {answer[0]})" and last.startswith('zz-last: ')
+    finally:
+        for name in ('aa-first', 'zz-last'):
+            server.api('DELETE', f'sys/policies/acl/{name}')
+
+
 @pytest.mark.parametrize('text', [
     'path "x/y" { capabilities = ["read"] } foo "z" {}', 'path "x/y" { capabilities = ["read"]', 'path "x/y',
     'path = { "x/y" = {} }', 'Path "x/y" {}', 'path <<X\nx/y\nX\n{}', 'path "x/${"y"}" {}', "path 'x/y' {}", '/* path',

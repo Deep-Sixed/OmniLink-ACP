@@ -238,14 +238,17 @@ def _capabilities(body: list[tuple[str, str]]) -> set[str] | None:
 def _covers(path: str, *target: str) -> bool:
     """Whether a policy path can match a request path under ``target``, whose last segment is
     a prefix. As the backends match: ``*`` at the end stands for anything, ``+`` for one
-    segment. Any other use of them, and a template, is taken to match too."""
+    segment. Any other use of them is taken to match too. A template is taken to stand for
+    anything, to the end: its value is not in the policy, and may have slashes in it."""
+    path, template, _ = path.partition('{{')
+    path += '*' if template else ''
     wild = path.endswith('*')
     segments = (path[:-1] if wild else path).split('/')
     for i, wanted in enumerate(target):
         if i == len(segments):
             return False
         segment, last = segments[i], i == len(segments) - 1
-        if '+' in segment or '*' in segment or '{{' in segment:
+        if '+' in segment or '*' in segment:
             if last and wild:
                 return True
             continue
@@ -272,6 +275,7 @@ def lint(name: str, text: str) -> list[str]:
         path = path.removeprefix('/')       # as the backends do
         if path in _BUILT_IN.get(name, ()):
             continue
+        written = path
         # The principal-only template (5c.0) is read as the segment it resolves to; any
         # other template is not allowed.
         path = re.sub(r'\{\{identity\.entity\.aliases\.auth_approle_[0-9a-f]{8}\.custom_metadata\.'
@@ -287,12 +291,12 @@ def lint(name: str, text: str) -> list[str]:
             own = f'auth/approle-{m.group(1)}/role/{m.group(2)}/secret-id/lookup'
         if path == own:
             continue
-        if _covers(path, 'auth', 'approle'):
+        if _covers(written, 'auth', 'approle'):
             problems.append(f'{name}: "{path}" reaches AppRole logins or roles beyond looking up its own')
             continue
         # Who can write policies can give itself the same.
         if (capabilities is None or not capabilities <= _HARMLESS) \
-                and (_covers(path, 'sys', 'policies', 'acl') or _covers(path, 'sys', 'policy')):
+                and (_covers(written, 'sys', 'policies', 'acl') or _covers(written, 'sys', 'policy')):
             problems.append(f'{name}: "{path}" can change policies')
             continue
         if name == 'default':
