@@ -1,5 +1,7 @@
 import asyncio
+import collections
 import contextlib
+import random
 import socket
 
 import httpx
@@ -21,10 +23,27 @@ def _no_shutdown_left_over():
     AppStatus.should_exit = False
 
 
+_recent_ports: collections.deque = collections.deque(maxlen=100)
+
+
 def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+    """A port that is free now, for a server a test starts a moment later. Not one the system
+    would give (``bind`` to 0): those also go to every outgoing connection, which can take it
+    first. From below that range (32768 on Linux), at random, so that parallel workers do
+    not pick the same one."""
+    choose = random.SystemRandom()
+    for _ in range(1000):
+        port = choose.randrange(20000, 32000)
+        if port in _recent_ports:
+            continue
+        with socket.socket() as sock:
+            try:
+                sock.bind(('127.0.0.1', port))
+            except OSError:
+                continue
+        _recent_ports.append(port)
+        return port
+    raise RuntimeError('no free port')
 
 
 def registry_for(clients: dict[str, set[str]]) -> tuple[ClientRegistry, dict[str, str]]:
