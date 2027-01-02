@@ -9,6 +9,7 @@ import contextlib
 import json
 import sqlite3
 import sys
+import threading
 import time
 
 import anyio
@@ -124,6 +125,60 @@ async def test_a_call_cancelled_at_the_send_boundary_is_recorded_as_not_sent(tmp
         monkeypatch.setattr(w.dispatcher, 'confirm', confirm)
         await scope_cancelled(lambda: w.dispatcher.call('alice', UNARY, {}), reached.is_set)
         assert outcomes(w.reg.audit) == [('cancelled', 'caller cancelled; not_sent')] and not w.unary.calls
+
+
+def decisions(audit):
+    """Each authorization's operation, and each outcome's status, in the order of the log."""
+    rows = [(e['kind'], json.loads(e['detail'])) for e in audit.events() if e['kind'].startswith('invoke.')]
+    return [d['operation'] if kind == 'invoke.authorize' else d['status'] for kind, d in rows]
+
+
+@pytest.mark.parametrize('leave', ['caller', 'gateway', 'deadline'])
+async def test_an_authorization_abandoned_before_its_record_leaves_none(tmp_path, monkeypatch, leave):
+    """Its thread outlives the call. It must not log a dispatch after the call was given up."""
+    with opened(tmp_path) as w:
+        authorize, reached = w.dispatcher.evaluator.authorize, asyncio.Event()
+        loop, release, done = asyncio.get_running_loop(), threading.Event(), threading.Event()
+
+        def late(principal, capability, request_id, operation, **options):
+            if operation != 'dispatch':
+                return authorize(principal, capability, request_id, operation, **options)
+            loop.call_soon_threadsafe(reached.set)
+            release.wait(10)
+            try:
+                return authorize(principal, capability, request_id, operation, **options)
+            finally:
+                done.set()
+        monkeypatch.setattr(w.dispatcher.evaluator, 'authorize', late)
+        try:
+            if leave == 'caller':
+                await scope_cancelled(lambda: w.dispatcher.call('alice', UNARY, {}), reached.is_set)
+            elif leave == 'deadline':
+                with pytest.raises(Denied, match='deadline'):
+                    await w.dispatcher.call('alice', UNARY, {}, deadline=time.monotonic() + 1)
+                assert reached.is_set()
+            else:
+                call = asyncio.create_task(w.dispatcher.call('alice', UNARY, {}))
+                await until(reached.is_set)
+                await w.dispatcher.stop(5)
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+        finally:
+            release.set()
+        assert await asyncio.to_thread(done.wait, 10)
+        outcome = [] if leave == 'deadline' else ['cancelled']
+        assert decisions(w.reg.audit) == ['invoke.unary', *outcome] and not w.unary.calls
+
+
+async def test_an_authorization_abandoned_during_its_record_comes_before_the_outcome(tmp_path):
+    with opened(tmp_path) as w:
+        loop, reached = asyncio.get_running_loop(), asyncio.Event()
+
+        def check(conn):                               # inside the transaction that records the decision
+            loop.call_soon_threadsafe(reached.set)
+            time.sleep(0.5)
+        await scope_cancelled(lambda: w.dispatcher.call('alice', UNARY, {}, check=check), reached.is_set)
+        assert decisions(w.reg.audit) == ['invoke.unary', 'dispatch', 'cancelled'] and not w.unary.calls
 
 
 async def test_a_cancelled_stream_is_recorded(tmp_path):
