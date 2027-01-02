@@ -82,6 +82,44 @@ MCPFS_TOOL_TIMEOUT=360 mcpfs-fusefs mount stdio:// /mnt/omnilink -- python /path
   revokes the grant if a used refresh token is presented again. Do not copy the file. If
   a refresh's answer is lost, sign in again.
 
+## Secrets
+
+A command on the mount prints its result into the agent's session, where it stays. Use both
+of these:
+
+**1. Mask known kinds of secret in OmniLink.** Add a `redact` guardrail for the mount's
+principal to `guardrails` in the gateway's configuration. It runs before the result leaves
+the gateway:
+
+```json
+{
+  "name": "mount-secrets",
+  "kind": "redact",
+  "capabilities": ["*"],
+  "principals": ["shell-agent"],
+  "detectors": ["private_key", "aws_access_key", "jwt", "bearer", "github_token", "slack_token"]
+}
+```
+
+It recognizes only those formats. **It does not recognize passwords, session cookies or
+other API keys.** Do not list real secrets under `literals`: that stores them in the
+configuration.
+
+**2. Give the agent this rule** in the instructions it loads in every session, such as
+`CLAUDE.md` or `AGENTS.md`:
+
+```text
+Never show a password, token, API key or session cookie in a session, without exception.
+- If one appears in output, a file or a log, do not repeat it. Name only the field, where
+  it came from and the safe next step.
+- If you are not sure a value is sensitive, treat it as sensitive.
+- Do not run a command that would print one. Check that it exists, or compare it, without
+  printing it. Filter configuration files and logs before you display them.
+```
+
+The rule is an instruction, not a control: an agent can fail to follow it. Do not grant the
+mount's principal tools that return secrets, such as a `read` grant in OmniLink Vault.
+
 ## Limits
 
 - **A cancelled call has an unknown outcome.** Cancelling asks the upstream to stop; the
