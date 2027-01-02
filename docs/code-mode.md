@@ -1,7 +1,7 @@
 # Code Mode: design
 
-**Status: draft, for the maintainer's review.** Nothing here is built. The
-[decisions](#decisions-to-approve) at the end need approval before any code is written.
+**Status: approved by the maintainer on 2027-01-02,** with the [decisions](#decisions) at the
+end. Nothing here is available yet.
 
 ## What it is for
 
@@ -152,7 +152,7 @@ In the trial, code in OmniLink's sandbox could not reach the network or the host
 see a home directory or another process, start a process, write to the system, or go past the
 limits above for memory, `/tmp` and `/dev`.
 
-**Recommendation: Python in OmniLink's sandbox.** It adds no dependency, uses containment that
+**Chosen: Python in OmniLink's sandbox.** It adds no dependency, uses containment that
 CI already tests, and 26 ms is small beside one upstream call. Its weakness is that the code
 reaches the kernel through a seccomp filter that lists what is refused, not what is allowed. Monty
 inside the same sandbox would be stricter. The lines between sandbox and OmniLink would stay
@@ -221,9 +221,11 @@ failure, and a gate that fails runs again in full after the fix.
 process and not through cgroups, and the seccomp filter is a deny-list. These limits are the
 same as for plugins today.
 
-## Decisions to approve
+## Decisions
 
-| | Decision | Recommendation |
+All approved on 2027-01-02.
+
+| | Decision | Approved |
 | --- | --- | --- |
 | CM-1 | Engine | Python in OmniLink's sandbox. Monty can replace it later |
 | CM-2 | Who can use it | Off by default, turned on for each client |
