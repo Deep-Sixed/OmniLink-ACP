@@ -1,8 +1,11 @@
 import asyncio
 import collections
 import contextlib
+import fcntl
+import os
 import random
 import socket
+import tempfile
 
 import httpx
 import pytest
@@ -23,25 +26,39 @@ def _no_shutdown_left_over():
     AppStatus.should_exit = False
 
 
-_recent_ports: collections.deque = collections.deque(maxlen=100)
+_reserved_ports: collections.deque = collections.deque()
+_reservations = None
 
 
 def free_port() -> int:
-    """A port that is free now, for a server a test starts a moment later. Not one the system
-    would give (``bind`` to 0): those also go to every outgoing connection, which can take it
-    first. From below that range (32768 on Linux), at random, so that parallel workers do
-    not pick the same one."""
+    """A port for a server that a test starts a moment later: free now, with the next one,
+    and reserved by this process, so that no parallel worker is given it meanwhile. OpenBao
+    and HashiCorp Vault also listen on the port after the one they are told. Not a port the
+    system would give (``bind`` to 0): those also go to every outgoing connection, which can
+    take it first. Ours are below that range (32768 on Linux)."""
+    global _reservations
+    if _reservations is None:
+        path = os.path.join(tempfile.gettempdir(), f'omnilink-test-ports-{os.getuid()}')
+        _reservations = open(path, 'a')                 # noqa: SIM115  (locks last as long as it is open)
     choose = random.SystemRandom()
     for _ in range(1000):
-        port = choose.randrange(20000, 32000)
-        if port in _recent_ports:
+        port = choose.randrange(20000, 32000, 2)
+        if port in _reserved_ports:
             continue
-        with socket.socket() as sock:
-            try:
-                sock.bind(('127.0.0.1', port))
-            except OSError:
-                continue
-        _recent_ports.append(port)
+        try:
+            fcntl.lockf(_reservations, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
+        except OSError:                                 # another worker's
+            continue
+        try:
+            for number in (port, port + 1):
+                with socket.socket() as sock:
+                    sock.bind(('127.0.0.1', number))
+        except OSError:
+            fcntl.lockf(_reservations, fcntl.LOCK_UN, 1, port)
+            continue
+        _reserved_ports.append(port)
+        if len(_reserved_ports) > 500:
+            fcntl.lockf(_reservations, fcntl.LOCK_UN, 1, _reserved_ports.popleft())
         return port
     raise RuntimeError('no free port')
 
