@@ -67,6 +67,9 @@ OmniLink can read its upstream credentials from [OpenBao](https://openbao.org) o
 Vault, and let agents use the secrets you grant them, with your approval where you ask for
 it. It is off by default. See the [setup guide](docs/vault.md).
 
+A [proposed design](docs/credential-broker.md) lets agents use a credential from KeePassXC or
+OmniLink Vault without seeing it. It is not built.
+
 ## Development
 
 The [CI workflow](.github/workflows/ci.yml) runs the core, browser, sandbox,
