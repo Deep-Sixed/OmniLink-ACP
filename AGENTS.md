@@ -2,10 +2,30 @@
 
 Instructions for every AI assistant and other contributor.
 
-All general development happens in this repository: features, fixes, refactoring, tests,
-documentation and dependency updates. It is **public**. A separate downstream repository
-holds the maintainer's own deployment and imports this one's milestones. Nothing flows
-automatically from downstream to here.
+**Public is where OmniLink is built and managed. Private is where the maintainer operates
+their own installation.** This repository is **public**. A separate, private downstream
+repository imports its milestones. Nothing flows automatically from downstream to here.
+
+## Where work is recorded
+
+All primary project work is done and recorded here. Default any new work to this repository.
+
+| Here | Downstream only |
+|---|---|
+| Features, fixes, refactoring and dependency updates | Imported public milestones |
+| Architecture and design decisions | Personal infrastructure and customizations |
+| Roadmaps, milestones and release management | Production deployment and recovery |
+| Project coordination and decision records | Environment-specific configuration |
+| Issues, enhancements and bug tracking | Confidential security fixes pending disclosure |
+| Testing, qualification and documentation | Private operational records |
+| Shared AI assistant instructions and handoffs | |
+
+- The roadmap, release state and decision history are in the
+  [project decision record](https://github.com/Deep-Sixed/OmniLink-ACP/issues/46). Read it before touching a release, a tag or a pull
+  request it lists, and update it when the maintainer decides something.
+- If a record has both kinds of content, put the project part here, without the private
+  details, and keep the rest in a separate downstream record. Do not mention here that
+  confidential work exists.
 
 ## The flow
 
