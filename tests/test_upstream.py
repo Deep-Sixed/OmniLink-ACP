@@ -1,7 +1,7 @@
 import asyncio
+import os
 import socket
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -12,7 +12,7 @@ from omnilink.gateway import Upstream, build_gateway
 from omnilink.transports import HTTPAdapter
 from omnilink.upstream import Credential, UpstreamError, check_destination, check_url_syntax
 
-from conftest import client, free_port, registry_for, serve
+from conftest import UPSTREAM_PYTHON, client, free_port, registry_for, serve
 
 MOCK = str(Path(__file__).with_name('mock_upstream.py'))
 
@@ -88,8 +88,10 @@ def test_credential_sources(tmp_path, monkeypatch):
 @pytest.fixture
 async def http_upstream():
     port = free_port()
-    process = subprocess.Popen([sys.executable, MOCK, str(port)], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
+    # FastMCP 4 answers on loopback only for the host names it is told (test_pinning.py).
+    process = subprocess.Popen([UPSTREAM_PYTHON, MOCK, str(port)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL,
+                               env={**os.environ, 'FASTMCP_HTTP_ALLOWED_HOSTS': '["mcp.test"]'})
     url = f'http://127.0.0.1:{port}/mcp'
     probe = HTTPAdapter(url, allow_private=('127.0.0.1',))
     try:

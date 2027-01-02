@@ -884,10 +884,10 @@ def build_app(runtime: Any, settings: OAuthSettings, sessions: Any = None):
     # Hosted ContextBridge linking (6b): ContextBridge's answer comes back here.
     from .contextbridge import CALLBACK_PATH
     server._additional_http_routes.append(Route(CALLBACK_PATH, provider.delegation_callback, methods=["GET"]))
-    app = server.http_app(path="/mcp", transport="http")
-    # Stateful MCP sessions, limited per principal and ended when idle.
-    from .sessions import SessionLimits, limit_sessions
-    limit_sessions(app, sessions if sessions is not None else SessionLimits())
+    # MCP sessions and sessionless requests, limited per principal; idle sessions end.
+    from .sessions import SessionLimits, limited_app
+    # Which hosts are accepted is decided below, not by FastMCP's own guard.
+    app = limited_app(server, sessions if sessions is not None else SessionLimits(), host_origin_protection=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.hosts)
     return NoStore(app, keep_own=frozenset({b"referrer-policy"})), app, provider
 

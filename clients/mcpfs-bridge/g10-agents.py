@@ -134,7 +134,8 @@ def command(agent, mount, prompt):
                 "--settings", json.dumps({"permissions": {"allow": allow + ["command(ls)", "command(cat)"]}}),
                 "--output-format", "stream-json", "--print", prompt]
     return ["claude", "-p", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
-            "--no-session-persistence", "--tools", "Bash", "--allowedTools", f"Bash({mount}/tools/*)",
+            "--no-session-persistence", "--add-dir", str(mount),      # without it, ls and cat are refused there
+            "--tools", "Bash", "--allowedTools", f"Bash({mount}/tools/*)",
             f"Bash({mount}/*)", "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(sleep *)",
             "--output-format", "stream-json", "--verbose", "--max-budget-usd", "3", "--", prompt]
 

@@ -15,7 +15,7 @@ from omnilink.cli import check_exposure
 from omnilink.oauth import OAuthSettings, bind, serve as serve_oauth
 from omnilink.tls import listener_context
 
-from conftest import free_port
+from conftest import RawMCP, free_port
 from test_front import Setup
 from test_tls import CA
 
@@ -89,6 +89,13 @@ async def test_the_oauth_listener_on_another_address_answers_only_for_its_names(
                 assert metadata['authorization_endpoint'].startswith(f'https://omnilink.test:{port}/')
                 refused = await http.get(url, headers={'Host': 'other.example'})
                 assert refused.status_code == 400                 # no other Host is served
+                # MCP too, in both generations: 401 comes from the endpoint itself.
+                for version, method in (('2025-11-25', 'initialize'), ('2026-07-28', 'tools/list')):
+                    body, headers = RawMCP('', 'unknown', version).message(method, {}, 1)
+                    for host, status in ((f'omnilink.test:{port}', 401), ('other.example', 400)):
+                        answer = await http.post(f'https://127.0.0.2:{port}/mcp', json=body,
+                                                 headers={**headers, 'Host': host})
+                        assert answer.status_code == status
 
 
 def test_a_public_port_names_the_port_clients_use_not_the_listeners():

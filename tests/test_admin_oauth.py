@@ -24,7 +24,7 @@ from omnilink.core.store import MIGRATIONS, Store, _split_sql
 from omnilink.management import AdminOAuth, serve as serve_management
 from omnilink.oauth import ADMIN_SCOPES, OAuthSettings
 
-from conftest import client, free_port
+from conftest import client, free_port, UPSTREAM_PYTHON
 from test_front import Setup
 from test_oauth import PASS, REDIRECT, _code_from, _hidden, invalid_grant, listening, pkce
 
@@ -431,7 +431,7 @@ async def test_the_cli_wires_the_admin_plane_to_the_authorization_server(tmp_pat
     data, admin_port, oauth_port = sorted(ports)
     config = tmp_path / 'gateway.json'
     config.write_text(json.dumps({
-        'servers': [{'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}],
+        'servers': [{'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': UPSTREAM_PYTHON, 'args': [MOCK]}],
         'clients': [{'id': 'alice', 'token_sha256': hash_token(new_token()), 'allow': ['mcp:mock/echo']}]}))
     process = subprocess.Popen([sys.executable, '-m', 'omnilink.cli', '--config', str(config), '--port', str(data),
                                 '--admin-port', str(admin_port), '--oauth-port', str(oauth_port)],

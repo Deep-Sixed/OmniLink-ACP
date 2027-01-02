@@ -1,9 +1,12 @@
-"""A real ContextBridge (the pinned test dependency) on loopback for the 4e tests.
+"""A real ContextBridge (pinned, in an environment of its own) on loopback for the 4e tests.
 
 Its own code, unchanged: the Computer Engine with a temporary device policy (one
 readable root, no writable roots, commands disabled), its remote OAuth endpoint on
 loopback with an owner passphrase and authenticator, and ``127.0.0.1`` as an allowed
 redirect host. Nothing here touches a production ContextBridge.
+
+It needs FastMCP 3 and OmniLink uses FastMCP 4, so it only ever runs as another process,
+with the interpreter that ``peers.LEGACY_PYTHON`` names.
 """
 from __future__ import annotations
 
@@ -13,16 +16,33 @@ import json
 import os
 import re
 import secrets
-import shutil
 import socket
 import subprocess
-import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import pytest
+
+from peers import LEGACY_PYTHON, legacy_has
 
 PASSPHRASE = 'correct horse battery staple'
+
+
+needs_contextbridge = pytest.mark.skipif(
+    not legacy_has('contextbridge') and os.environ.get('OMNILINK_REQUIRE_LEGACY') != '1',
+    reason='ContextBridge is not installed (tests/contextbridge-requirements.txt; '
+           'OMNILINK_REQUIRE_LEGACY=1 makes this a failure)')
+
+
+def contextbridge(code: str, *args: str) -> str:
+    """Run ``code`` with ContextBridge's own modules, and return what it prints."""
+    return subprocess.run([LEGACY_PYTHON, '-c', code, *args], check=True, capture_output=True, text=True,
+                          timeout=60).stdout.strip()
+
+
+def program(name: str) -> str:
+    return str(Path(LEGACY_PYTHON).with_name(name))
 
 
 def _ports(count: int) -> list[int]:
@@ -65,28 +85,29 @@ class Bridge:
             'commands': {'mode': 'disabled'},
         }
         self.config.write_text(json.dumps(config))     # JSON is YAML
-        from contextbridge.oauth import totp
-        from contextbridge.oauth.store import OAuthStore
-        self.totp_secret = totp.new_secret()
-        OAuthStore(self.secret_dir / 'oauth.json').set_owner(PASSPHRASE, self.totp_secret)
+        self.totp_secret = contextbridge(
+            'import pathlib, sys\n'
+            'from contextbridge.oauth import totp\n'
+            'from contextbridge.oauth.store import OAuthStore\n'
+            'secret = totp.new_secret()\n'
+            'OAuthStore(pathlib.Path(sys.argv[1])).set_owner(sys.argv[2], secret)\n'
+            'print(secret)', str(self.secret_dir / 'oauth.json'), PASSPHRASE)
         self.process = None
 
     def code(self) -> str:
         """A fresh authenticator code. ContextBridge refuses a code whose window was
         used already; the test resets that counter in its own state file."""
-        from contextbridge.oauth import totp
         state_path = self.secret_dir / 'oauth.json'
         state = json.loads(state_path.read_text())
         state['owner']['totp_last_counter'] = 0
         state_path.write_text(json.dumps(state))
-        return totp.code_at(self.totp_secret, totp.counter_at())
+        return contextbridge('import sys\nfrom contextbridge.oauth import totp\n'
+                             'print(totp.code_at(sys.argv[1], totp.counter_at()))', self.totp_secret)
 
     async def start(self):
-        executable = shutil.which('contextbridge-computer', path=os.path.dirname(sys.executable)) \
-            or shutil.which('contextbridge-computer')
         env = {k: v for k, v in os.environ.items() if not k.startswith('CONTEXTBRIDGE')}
         env['CONTEXTBRIDGE_COMPUTER_TOKEN'] = self.token
-        self.process = subprocess.Popen([executable, '--config', str(self.config)], env=env,
+        self.process = subprocess.Popen([program('contextbridge-computer'), '--config', str(self.config)], env=env,
                                         stdout=subprocess.DEVNULL, stderr=open(self.root / 'stderr.log', 'w'))
         async with httpx.AsyncClient() as http:
             for _ in range(300):
@@ -143,10 +164,9 @@ class Bridge:
 
     def revoke_all(self):
         """The owner revokes every grant in ContextBridge (its own admin command)."""
-        executable = shutil.which('contextbridge-admin', path=os.path.dirname(sys.executable))
         state = json.loads((self.secret_dir / 'oauth.json').read_text())
         for client_id in list(state.get('clients', {})):
-            subprocess.run([executable, '--config', str(self.config), 'oauth-revoke', client_id],
+            subprocess.run([program('contextbridge-admin'), '--config', str(self.config), 'oauth-revoke', client_id],
                            check=True, capture_output=True, timeout=60)
 
 

@@ -42,8 +42,9 @@ Internal reasons are never passed on; they stay in the audit log.
 (``127.0.0.1``, ``localhost`` or ``::1``, any port) and, from a browser, only pages
 on a loopback origin or its own: a page at another name that DNS rebinding points at
 this machine gets nothing, not even ``/healthz``. It runs under the process's
-connection admission (``listeners.ConnectionGuard``), and its MCP sessions stay
-stateful, limited per principal and ended when idle (``sessions.SessionLimits``).
+connection admission (``listeners.ConnectionGuard``). It serves the MCP versions with
+sessions (up to 2025-11-25) and without them (2026-07-28); both are limited per
+principal, and idle sessions end (``sessions.SessionLimits``).
 """
 from __future__ import annotations
 
@@ -62,8 +63,7 @@ from fastmcp.server.auth import AccessToken, TokenVerifier
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
 from fastmcp.server.providers import Provider
-from fastmcp.tools import Tool
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import Tool, ToolResult
 from mcp.types import ContentBlock, TextContent, ToolAnnotations
 from pydantic import PrivateAttr, TypeAdapter
 
@@ -75,6 +75,7 @@ from .core.audit import AuditUnavailable
 from .core.dispatch import Denied, Dispatcher
 from .core.oauth import access_current
 from .core.model import Capability
+from .transports import WireAnnotations
 
 _log = logging.getLogger("omnilink.front")
 _CONTENT = TypeAdapter(list[ContentBlock])
@@ -263,7 +264,21 @@ def _output_schema(capability: Capability) -> dict | None:
     if schema is None:
         return None
     inner = schema.get("properties", {}).get("structuredContent")
-    return inner if isinstance(inner, dict) else None
+    # Only a schema for an object: from 2026-07-28 an upstream may declare any other, which
+    # a client of an earlier version would refuse, and the whole listing with it. Such a
+    # result is shown in an object (_structured), without a schema.
+    return _object_schema(inner) if isinstance(inner, dict) and inner.get("type", "object") == "object" else None
+
+
+def _object_schema(schema: dict) -> dict:
+    """``schema`` with the type that MCP requires and some upstreams leave out."""
+    return schema if "type" in schema else {**schema, "type": "object"}
+
+
+def _structured(value: Any) -> dict | None:
+    """Structured content every MCP version can carry: an object as it is, and any other
+    value (allowed from 2026-07-28) as ``{"result": value}``."""
+    return value if value is None or isinstance(value, dict) else {"result": value}
 
 
 class CoreTool(Tool):
@@ -307,7 +322,7 @@ class CoreTool(Tool):
                 content = _CONTENT.validate_python(value.get("content", []))
             except ValueError as exc:
                 raise tool_error("RESULT_INVALID") from exc
-            return ToolResult(content=content, structured_content=value.get("structuredContent"))
+            return ToolResult(content=content, structured_content=_structured(value.get("structuredContent")))
         raise failure_error(result)
 
 
@@ -485,8 +500,8 @@ class CoreProvider(Provider):
             # REST metadata is OmniLink's own (4c); only the read-only hint is an MCP annotation.
             annotations = ToolAnnotations(readOnlyHint=bool(capability.annotations.get("readOnlyHint")))
         else:
-            annotations = ToolAnnotations(**capability.annotations) if capability.annotations else None
-        parameters = capability.input_schema or {"type": "object"}
+            annotations = WireAnnotations(**capability.annotations) if capability.annotations else None
+        parameters = _object_schema(capability.input_schema or {})
         output_schema = _output_schema(capability)
         if compact:
             from .optimize import compact_description, compact_schema
@@ -746,12 +761,11 @@ ALLOWED_ORIGINS: list[str] = []
 
 def http_app(gateway: FastMCP, sessions: Any = None):
     """The data listener's application: MCP at ``/mcp`` and the A2A, REST and health
-    routes, behind FastMCP's strict Host and Origin guard, with stateful MCP sessions
-    limited per principal (``sessions.SessionLimits``)."""
-    from .sessions import SessionLimits, limit_sessions
-    app = gateway.http_app(path="/mcp", transport="http", host_origin_protection=True,
-                           allowed_hosts=ALLOWED_HOSTS, allowed_origins=ALLOWED_ORIGINS)
-    return limit_sessions(app, sessions if sessions is not None else SessionLimits())
+    routes, behind FastMCP's strict Host and Origin guard, with MCP sessions and
+    sessionless requests limited per principal (``sessions.SessionLimits``)."""
+    from .sessions import SessionLimits, limited_app
+    return limited_app(gateway, sessions if sessions is not None else SessionLimits(), host_origin_protection=True,
+                       allowed_hosts=ALLOWED_HOSTS, allowed_origins=ALLOWED_ORIGINS)
 
 
 async def serve(gateway: FastMCP, port: int, *, host: str = "127.0.0.1", tls: Any = None,

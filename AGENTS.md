@@ -52,9 +52,15 @@ Use Linux and Python 3.12 to 3.14, in a virtual environment:
 python -m pip install -e '.[test,browser]'
 python -m playwright install chromium
 npm ci --prefix tests/interop --ignore-scripts
-python -m pytest -q
+python -m venv .venv/legacy
+.venv/legacy/bin/python -m pip install -r tests/contextbridge-requirements.txt
+OMNILINK_LEGACY_PYTHON="$PWD/.venv/legacy/bin/python" python -m pytest -q
 ```
 
-Tests that need bubblewrap, OpenBao, Vault, Node or a browser are skipped when these are
-missing, so check the skip count before calling a run complete. CI runs them all;
-[the workflow](.github/workflows/ci.yml) shows the setup.
+The `legacy` environment has the previous MCP SDK. ContextBridge needs it, and it provides
+real 2025-11-25 clients and servers. `OMNILINK_TEST_CLIENT=2026-07-28` and
+`OMNILINK_TEST_UPSTREAM=legacy` run the same tests with the other MCP version on that side.
+
+Tests that need bubblewrap, OpenBao, Vault, Node, a browser or the `legacy` environment are
+skipped when these are missing, so check the skip count before calling a run complete. CI runs
+them all; [the workflow](.github/workflows/ci.yml) shows the setup.

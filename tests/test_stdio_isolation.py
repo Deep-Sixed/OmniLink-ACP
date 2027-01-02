@@ -24,7 +24,7 @@ PYTHON_RUNTIME = {'LC_CTYPE'}
 
 async def environment(adapter):
     result = await adapter.invoke('environment', {})
-    return result.structuredContent or json.loads(result.content[0].text)
+    return result.structured_content or json.loads(result.content[0].text)
 
 
 async def test_gateway_secrets_are_not_inherited(monkeypatch):

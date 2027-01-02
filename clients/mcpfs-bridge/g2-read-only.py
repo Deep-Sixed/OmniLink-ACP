@@ -207,7 +207,7 @@ def gate(run):
     server.write_text(UPSTREAM)
     tools = asyncio.run(upstream_tools(server))
     check("0: the upstream has exactly the four test tools", {t.name for t in tools} == ALL, tools)
-    check("0: every one is declared read-only", all(t.annotations.readOnlyHint for t in tools), tools)
+    check("0: every one is declared read-only", all(t.annotations.read_only_hint for t in tools), tools)
     clients = []
     for who, granted in GRANTS.items():
         run.tokens[who] = new_token()

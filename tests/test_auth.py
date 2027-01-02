@@ -17,7 +17,7 @@ class StdioAdapter(_StdioAdapter):
     """Phase 2b's behaviour, outside the 5c-3a sandbox (tests/test_stdio_sandbox.py covers it)."""
     sandbox: object = None
 
-from conftest import client, serve
+from conftest import UPSTREAM_PYTHON, client, refused_with_401, serve
 
 MOCK = str(Path(__file__).with_name('mock_upstream.py'))
 
@@ -104,7 +104,7 @@ async def test_cross_client_isolation_over_http():
     reg = registry(entry('alice', alice, allow=['mcp:mock/echo']),
                    entry('bob', bob, allow=['mcp:mock/wait']),
                    entry('eve', expired_token, allow=['mcp:mock/echo'], expires=past))
-    gateway = await build_gateway([Upstream('mock', StdioAdapter(sys.executable, (MOCK,)))],
+    gateway = await build_gateway([Upstream('mock', StdioAdapter(UPSTREAM_PYTHON, (MOCK,)))],
                                   reg, RegistryTokenVerifier(reg))
     async with serve(gateway) as url:
         async with client(url, alice) as c:
@@ -119,9 +119,7 @@ async def test_cross_client_isolation_over_http():
             with pytest.raises(ToolError, match="Unknown tool: 'mock__echo'"):
                 await c.call_tool('mock__echo', {'value': 'not yours'})
         for token in (None, new_token(), expired_token, alice[:-1] + ('A' if alice[-1] != 'A' else 'B')):
-            with pytest.raises(Exception, match='401'):
-                async with client(url, token) as c:
-                    await c.list_tools()
+            await refused_with_401(url, token)
 
 
 async def test_routed_tool_refuses_without_caller_identity():
@@ -145,7 +143,7 @@ async def test_concurrent_clients_with_disjoint_grants():
     alice, bob = new_token(), new_token()
     reg = registry(entry('alice', alice, allow=['mcp:mock/echo']),
                    entry('bob', bob, allow=['mcp:mock/environment']))
-    gateway = await build_gateway([Upstream('mock', StdioAdapter(sys.executable, (MOCK,)))],
+    gateway = await build_gateway([Upstream('mock', StdioAdapter(UPSTREAM_PYTHON, (MOCK,)))],
                                   reg, RegistryTokenVerifier(reg))
 
     async def session(token, own, own_args, other, label):
@@ -238,13 +236,11 @@ async def test_broken_config_is_a_denial_not_a_server_error(tmp_path):
     path = tmp_path / 'gateway.json'
     path.write_text(json.dumps({'clients': [entry('alice', token, allow=['mcp:mock/echo'])]}))
     reg = ClientRegistry.from_file(path)
-    gateway = await build_gateway([Upstream('mock', StdioAdapter(sys.executable, (MOCK,)))],
+    gateway = await build_gateway([Upstream('mock', StdioAdapter(UPSTREAM_PYTHON, (MOCK,)))],
                                   reg, RegistryTokenVerifier(reg))
     async with serve(gateway) as url:
         path.write_text('[]')
-        with pytest.raises(Exception, match='401'):
-            async with client(url, token) as c:
-                await c.list_tools()
+        await refused_with_401(url, token)
 
 
 
@@ -278,7 +274,7 @@ def test_capability_grammar_and_exact_matching():
 async def test_grant_for_another_protocol_does_not_expose_mcp_tool():
     token = new_token()
     reg = registry(entry('alice', token, allow=['a2a:mock/echo', 'rest:mock/echo', 'mcp:other/echo']))
-    gateway = await build_gateway([Upstream('mock', StdioAdapter(sys.executable, (MOCK,)))],
+    gateway = await build_gateway([Upstream('mock', StdioAdapter(UPSTREAM_PYTHON, (MOCK,)))],
                                   reg, RegistryTokenVerifier(reg))
     async with serve(gateway) as url, client(url, token) as c:
         assert await c.list_tools() == []
