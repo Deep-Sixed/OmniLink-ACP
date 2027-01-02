@@ -4,11 +4,15 @@ covered in test_rest and test_grpc).
 A host name resolves to loopback once, and to the metadata address on every later
 lookup; a pinned client makes exactly one lookup per discovery or call and connects
 to the checked address, so the call works and never reaches the second answer."""
+import ipaddress
 import socket
 
+import httpcore2
+import httpx2
 import pytest
 
 from omnilink import upstream
+from omnilink.pinned_mcp import PinnedMCPTransport, ResponseTooLarge
 from omnilink.transports import HTTPAdapter
 
 from test_upstream import http_upstream  # noqa: F401  (fixture)
@@ -39,6 +43,31 @@ async def test_mcp_over_http_connects_only_to_the_checked_address(http_upstream,
         answers.clear()
         result = await adapter.invoke('echo', {'value': 'pinned'})
         assert 'pinned' in result.content[0].text and answers == ['mcp.test']
+
+
+async def test_the_mcp_connection_refuses_any_other_destination():
+    transport = PinnedMCPTransport('mcp.example', 443, ipaddress.ip_address('127.0.0.1'), 1024)
+    # SDK upgrade gate: httpx2's transport keeps its pool in ``_pool``, which is replaced.
+    assert isinstance(transport._pool, httpcore2.AsyncConnectionPool)
+    assert transport._pool._network_backend is transport.backend
+    for host, port in (('other.example', 443), ('mcp.example', 80)):
+        with pytest.raises(httpcore2.ConnectError, match='unregistered'):
+            await transport.backend.connect_tcp(host, port)
+    with pytest.raises(httpcore2.ConnectError):
+        await transport.backend.connect_unix_socket('/tmp/x')
+    assert transport.backend.connected == []
+
+
+async def test_an_mcp_response_is_read_up_to_its_limit(http_upstream):  # noqa: F811
+    port = httpx2.URL(http_upstream).port
+    for limit, fits in ((1 << 20, True), (10, False)):
+        transport = PinnedMCPTransport('127.0.0.1', port, ipaddress.ip_address('127.0.0.1'), limit)
+        async with httpx2.AsyncClient(transport=transport) as http:
+            if fits:
+                assert (await http.post(http_upstream, json={})).content
+            else:
+                with pytest.raises(ResponseTooLarge):
+                    await http.post(http_upstream, json={})
 
 
 async def test_mcp_over_http_refuses_a_session_without_its_check():

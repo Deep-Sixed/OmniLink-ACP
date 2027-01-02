@@ -306,10 +306,13 @@ class Evaluator:
         return []
 
     def _audited(self, principal_id: str, checked: Decision, evaluate: Callable, *, request_id, operation,
-                 expect: Binding | None, check: Callable | None, **audit_fields) -> Decision:
+                 expect: Binding | None, check: Callable | None, abandoned: Callable[[], bool] | None = None,
+                 **audit_fields) -> Decision:
         try:
             with self.registry.store.transaction() as conn:
                 revision = self._policy_revision(conn)
+                if abandoned is not None and abandoned():
+                    return Decision(False, "abandoned", revision)
                 final, _ = evaluate(conn, revision)
                 if not checked.allowed:
                     final = Decision(False, checked.reason, revision)
@@ -340,13 +343,17 @@ class Evaluator:
 
     def authorize(self, principal_id: str, capability_id: str, request_id: str | None = None,
                   operation: str = "invoke", *, expect: Binding | None = None,
-                  check: Callable[[sqlite3.Connection], str | None] | None = None) -> Decision:
+                  check: Callable[[sqlite3.Connection], str | None] | None = None,
+                  abandoned: Callable[[], bool] | None = None) -> Decision:
         """Decide and commit the mandatory audit record atomically, before any upstream call.
 
         ``expect``: deny unless the decision has the same authority as this binding.
         ``check``: an additional condition evaluated in the same transaction; it
         returns a denial reason or None. If the audit record cannot be written, the
         call is denied.
+        ``abandoned``: whether the caller has stopped waiting for the decision. It is
+        asked in the same transaction, and if so nothing is recorded: a record the
+        caller writes after giving up is never followed by this one.
         """
         with self.registry.store.snapshot() as conn:
             local, needs = self._local(conn, principal_id, capability_id)
@@ -358,7 +365,7 @@ class Evaluator:
             return self._audited(principal_id, checked,
                                  lambda conn, revision: self._evaluate_agent(conn, principal_id, agent, revision),
                                  request_id=request_id, operation=operation, expect=expect, check=check,
-                                 target_kind="agent", target=agent)
+                                 abandoned=abandoned, target_kind="agent", target=agent)
 
         def evaluate(conn, revision):
             try:
@@ -371,7 +378,7 @@ class Evaluator:
         # A malformed capability ID is caller input; it is not recorded verbatim.
         recorded = None if checked.reason == "invalid capability" else capability_id
         return self._audited(principal_id, checked, evaluate, request_id=request_id, operation=operation,
-                             expect=expect, check=check, capability_id=recorded)
+                             expect=expect, check=check, abandoned=abandoned, capability_id=recorded)
 
     def authorize_agent(self, principal_id: str, namespace: str, request_id: str | None = None,
                         operation: str = "agent.send", *, expect: Binding | None = None) -> Decision:

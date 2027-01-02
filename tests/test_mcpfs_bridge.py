@@ -13,7 +13,7 @@ import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
-from mcp import McpError
+from mcp import MCPError
 
 from omnilink.front import build_front
 
@@ -108,7 +108,7 @@ async def test_revocation_at_the_gateway_ends_access(world, tmp_path):
     async with bridge('--credentials', path) as c:
         assert await echo(c) == 'hi'
         world.runtime.registry.set_principal_enabled('alice', False)
-        with pytest.raises(McpError, match='not carried out'):
+        with pytest.raises(MCPError, match='not carried out'):
             await echo(c)
 
 
@@ -245,10 +245,16 @@ async def cut_stream(script, writer, message):
     writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\r\n\r\n')
 
 
-@pytest.mark.parametrize('failure', [dropped, bad_gateway, cut_stream])
+async def stopping(script, writer, message):
+    # What a gateway on MCP SDK 2 answers a call that its shutdown cuts off.
+    script.reply(writer, 200, {'jsonrpc': '2.0', 'id': message['id'],
+                               'error': {'code': -32000, 'message': 'Connection closed'}})
+
+
+@pytest.mark.parametrize('failure', [dropped, bad_gateway, cut_stream, stopping])
 async def test_a_call_that_may_have_run_is_never_sent_again(tmp_path, failure):
     async with scripted(tmp_path, failure) as (script, c):
-        with pytest.raises(McpError, match='outcome is unknown'):
+        with pytest.raises(MCPError, match='outcome is unknown'):
             await c.call_tool('x', {})
         assert script.seen.count('tools/call') == 1
 
@@ -298,7 +304,7 @@ async def test_a_refusal_is_reported_as_not_carried_out(tmp_path):
     async def forbidden(script, writer, message):
         script.reply(writer, 403)
     async with scripted(tmp_path, forbidden) as (script, c):
-        with pytest.raises(McpError, match='HTTP 403.*not carried out'):
+        with pytest.raises(MCPError, match='HTTP 403.*not carried out'):
             await c.call_tool('x', {})
         assert script.seen.count('tools/call') == 1
 

@@ -9,19 +9,19 @@ import contextlib
 import json
 import sqlite3
 import sys
+import threading
 import time
 
 import anyio
+import httpx
 import pytest
-from mcp import McpError
-from mcp.types import CancelledNotification, CancelledNotificationParams, ClientNotification
 
 from omnilink.core.adapter import CancelResult, Event, EventKind, Limits
 from omnilink.core.dispatch import Denied
 from omnilink.core.hooks import HookVerdict, Stage
 from omnilink.front import build_front
 
-from conftest import client, free_port, serve
+from conftest import CLIENT_VERSION, RawMCP, free_port, serve
 from core_fixtures import World
 from test_front import Setup, until
 
@@ -127,6 +127,60 @@ async def test_a_call_cancelled_at_the_send_boundary_is_recorded_as_not_sent(tmp
         assert outcomes(w.reg.audit) == [('cancelled', 'caller cancelled; not_sent')] and not w.unary.calls
 
 
+def decisions(audit):
+    """Each authorization's operation, and each outcome's status, in the order of the log."""
+    rows = [(e['kind'], json.loads(e['detail'])) for e in audit.events() if e['kind'].startswith('invoke.')]
+    return [d['operation'] if kind == 'invoke.authorize' else d['status'] for kind, d in rows]
+
+
+@pytest.mark.parametrize('leave', ['caller', 'gateway', 'deadline'])
+async def test_an_authorization_abandoned_before_its_record_leaves_none(tmp_path, monkeypatch, leave):
+    """Its thread outlives the call. It must not log a dispatch after the call was given up."""
+    with opened(tmp_path) as w:
+        authorize, reached = w.dispatcher.evaluator.authorize, asyncio.Event()
+        loop, release, done = asyncio.get_running_loop(), threading.Event(), threading.Event()
+
+        def late(principal, capability, request_id, operation, **options):
+            if operation != 'dispatch':
+                return authorize(principal, capability, request_id, operation, **options)
+            loop.call_soon_threadsafe(reached.set)
+            release.wait(10)
+            try:
+                return authorize(principal, capability, request_id, operation, **options)
+            finally:
+                done.set()
+        monkeypatch.setattr(w.dispatcher.evaluator, 'authorize', late)
+        try:
+            if leave == 'caller':
+                await scope_cancelled(lambda: w.dispatcher.call('alice', UNARY, {}), reached.is_set)
+            elif leave == 'deadline':
+                with pytest.raises(Denied, match='deadline'):
+                    await w.dispatcher.call('alice', UNARY, {}, deadline=time.monotonic() + 1)
+                assert reached.is_set()
+            else:
+                call = asyncio.create_task(w.dispatcher.call('alice', UNARY, {}))
+                await until(reached.is_set)
+                await w.dispatcher.stop(5)
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+        finally:
+            release.set()
+        assert await asyncio.to_thread(done.wait, 10)
+        outcome = [] if leave == 'deadline' else ['cancelled']
+        assert decisions(w.reg.audit) == ['invoke.unary', *outcome] and not w.unary.calls
+
+
+async def test_an_authorization_abandoned_during_its_record_comes_before_the_outcome(tmp_path):
+    with opened(tmp_path) as w:
+        loop, reached = asyncio.get_running_loop(), asyncio.Event()
+
+        def check(conn):                               # inside the transaction that records the decision
+            loop.call_soon_threadsafe(reached.set)
+            time.sleep(0.5)
+        await scope_cancelled(lambda: w.dispatcher.call('alice', UNARY, {}, check=check), reached.is_set)
+        assert decisions(w.reg.audit) == ['invoke.unary', 'dispatch', 'cancelled'] and not w.unary.calls
+
+
 async def test_a_cancelled_stream_is_recorded(tmp_path):
     with opened(tmp_path) as w:
         w.streaming.script = [Event.of(EventKind.DATA, 1), 'hang']
@@ -173,29 +227,34 @@ async def test_stopping_does_not_wait_forever(tmp_path):
         assert len(outcomes(w.reg.audit)) == 1
 
 
-async def waiting_call(tmp_path, url, setup):
+async def waiting_call(tmp_path, url, setup, http, version=CLIENT_VERSION):
+    """A call in progress, over plain HTTP: its request ID is 7."""
     marker = tmp_path / 'call'
-    c = client(url, setup.alice)
-    await c.__aenter__()
-    request_id = c.session._request_id
-    task = asyncio.create_task(c.call_tool('mock__wait', {'marker': str(marker)}))
+    raw = RawMCP(url, setup.alice, version)
+    if not raw.modern:
+        await raw.open(http)
+    task = asyncio.create_task(raw.post(http, 'tools/call', {'name': 'mock__wait',
+                                                             'arguments': {'marker': str(marker)}}, 7))
     await until(marker.with_suffix('.started').exists)
-    return c, request_id, task, marker
+    return raw, task, marker
 
 
-async def test_an_mcp_client_cancelling_over_http_is_recorded(tmp_path):
+@pytest.mark.parametrize('version', ['2025-11-25', '2026-07-28'])
+async def test_an_mcp_client_cancelling_over_http_is_recorded(tmp_path, version):
     setup = Setup(tmp_path)
     setup.write(setup.config(allow_alice=('mcp:mock/wait',)))
-    async with setup.runtime(cleanup_timeout=2.0) as runtime, serve(build_front(runtime)) as url:
-        c, request_id, task, marker = await waiting_call(tmp_path, url, setup)
-        await c.session.send_notification(ClientNotification(
-            CancelledNotification(params=CancelledNotificationParams(requestId=request_id))))
-        with pytest.raises(McpError, match='Request cancelled'):
-            await asyncio.wait_for(task, 10)
+    async with setup.runtime(cleanup_timeout=2.0) as runtime, serve(build_front(runtime)) as url, \
+            httpx.AsyncClient(timeout=30) as http:
+        raw, task, marker = await waiting_call(tmp_path, url, setup, http, version)
+        if raw.modern:
+            task.cancel()                      # closing the response stream is the cancellation
+        else:
+            await raw.post(http, 'notifications/cancelled', {'requestId': 7})
+            answer = raw.answer(await asyncio.wait_for(task, 10))
+            assert answer['error']['message'] == 'Request cancelled'
         await until(lambda: outcomes(runtime.registry.audit))
         assert outcomes(runtime.registry.audit) == [('uncertain', 'caller cancelled; cancellation sent')]
         assert marker.with_suffix('.cancelled').exists() and not marker.with_suffix('.completed').exists()
-        await c.__aexit__(None, None, None)
 
 
 async def test_a_gateway_told_to_stop_records_the_calls_in_flight(tmp_path):
@@ -214,13 +273,12 @@ async def test_a_gateway_told_to_stop_records_the_calls_in_flight(tmp_path):
                     (await asyncio.open_connection('127.0.0.1', port))[1].close()
                     break
                 await asyncio.sleep(0.1)
-        c, _, task, _ = await waiting_call(tmp_path, f'http://127.0.0.1:{port}/mcp', setup)
-        process.terminate()
-        await asyncio.wait_for(process.wait(), 20)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await c.__aexit__(None, None, None)
+        async with httpx.AsyncClient(timeout=30) as http:
+            _, task, _ = await waiting_call(tmp_path, f'http://127.0.0.1:{port}/mcp', setup, http)
+            process.terminate()
+            await asyncio.wait_for(process.wait(), 20)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     finally:
         if process.returncode is None:
             process.kill()

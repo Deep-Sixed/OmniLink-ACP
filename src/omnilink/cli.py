@@ -162,8 +162,9 @@ def main() -> None:
     parser.add_argument("--a2a-facade", action="store_true",
                         help="also offer A2A agents to MCP clients as four generic tools (4b; off by default)")
     parser.add_argument("--session-limit", type=int, default=64, metavar="N",
-                        help="the most stateful MCP sessions one principal may hold open on each MCP listener "
-                             "(1 to 10000, default 64); a request opening another gets 503 until one ends")
+                        help="the most MCP sessions, and sessionless requests in progress, that one principal may "
+                             "hold open together on each MCP listener (1 to 10000, default 64); one more gets "
+                             "503 until one ends")
     parser.add_argument("--session-idle-seconds", type=float, default=1800.0, metavar="SECONDS",
                         help="end an MCP session after this long with no request in flight and no open stream "
                              "(1 to 604800, default 1800); the client then initializes again")

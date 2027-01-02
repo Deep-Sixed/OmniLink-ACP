@@ -19,7 +19,7 @@ from omnilink.front import build_front
 from omnilink.oauth import OAuthSettings
 from omnilink.secrets_api import Access, shared
 
-from conftest import client, free_port, serve
+from conftest import client, free_port, refused_with_401, serve
 from test_front import Setup
 from test_mcp_client_scopes import CALLBACK, approve, authorize, register
 from test_oauth import PASS, World, listening, pkce
@@ -198,9 +198,10 @@ async def test_a_rotated_token_gets_nothing(server, tmp_path):  # noqa: F811
             await asyncio.sleep(0.05)
         else:
             pytest.fail('the new token was not applied')
-        with pytest.raises(Exception, match='401|Unauthorized|unauthorized'):
+        with pytest.raises(Exception):
             async with b.local() as c:
                 await c.call_tool('omnilink_vault_get', {'name': 'QG_API'})
+        await refused_with_401(b.data_url, b.w.setup.alice)
 
 
 async def test_a_credential_replaced_mid_request_gets_nothing(server, tmp_path, monkeypatch):  # noqa: F811

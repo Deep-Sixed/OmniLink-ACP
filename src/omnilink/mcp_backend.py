@@ -201,9 +201,13 @@ def _envelope(output_schema: dict | None) -> dict | None:
 def descriptor(tool: Any) -> CapabilityDescriptor:
     """An MCP tool as the core sees it. Everything here is untrusted upstream
     metadata, and all of it feeds the capability revision."""
-    annotations = tool.annotations.model_dump(mode="json", exclude_none=True) if tool.annotations else {}
-    return CapabilityDescriptor(tool.name, tool.description or "", dict(tool.inputSchema or {}),
-                                _envelope(tool.outputSchema), annotations)
+    # Under the protocol's own names, never the SDK's: the revision must not depend on it.
+    annotations = tool.annotations.model_dump(mode="json", by_alias=True, exclude_none=True) \
+        if tool.annotations else {}
+    sent = getattr(tool, "sent_schemas", {})        # transports.UpstreamTool: where the SDK needed a change
+    return CapabilityDescriptor(tool.name, tool.description or "",
+                                dict(sent.get("inputSchema", tool.input_schema) or {}),
+                                _envelope(sent.get("outputSchema", tool.output_schema)), annotations)
 
 
 # How much of a tool error's text is read; the core keeps Limits.max_status_message of it.
@@ -352,7 +356,8 @@ class MCPAdapter(Adapter):
         report: dict[str, str] = {}
         self._calls[request.request_id] = report
         try:
-            result = await transport.invoke(request.target.name, request.arguments, report=report)
+            result = await transport.invoke(request.target.name, request.arguments, report=report,
+                                            input_schema=request.input_schema)
         except CredentialUnavailable as exc:
             # A missing variable or file, or a vault failure: read in the preflight,
             # before any connection.
@@ -375,7 +380,7 @@ class MCPAdapter(Adapter):
                 raise NotSent(ProtocolStatus("mcp", "upstream_unavailable")) from exc
             raise
         self._calls.pop(request.request_id, None)
-        if result.isError:
+        if result.is_error:
             # The tool's own text is passed on (and the post-invoke guardrails see it)
             # only where the upstream's settings allow it: it can quote a credential the
             # upstream was given. A ContextBridge call that does not name its devices can
@@ -389,8 +394,8 @@ class MCPAdapter(Adapter):
                                                 tool_error_text(result.content) if shown else ""))
         value: dict[str, Any] = {"content": [c.model_dump(mode="json", by_alias=True, exclude_none=True)
                                              for c in result.content]}
-        if result.structuredContent is not None:
-            value["structuredContent"] = result.structuredContent
+        if result.structured_content is not None:
+            value["structuredContent"] = result.structured_content
         if listing_for is not None:
             from .contextbridge import filter_device_listing
             value = filter_device_listing(value, listing_for)

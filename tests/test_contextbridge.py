@@ -22,10 +22,10 @@ from omnilink.contextbridge import (ContextBridgeConfigError, Contracts, Delegat
 from omnilink.front import build_front
 
 from conftest import client, serve
-from contextbridge_fixture import running
+from contextbridge_fixture import running, needs_contextbridge
 from test_front import Setup
 
-pytest.importorskip('contextbridge')
+pytestmark = needs_contextbridge
 
 READ = 'mcp:cb/read_file'
 LIST = 'mcp:cb/list_directory'
