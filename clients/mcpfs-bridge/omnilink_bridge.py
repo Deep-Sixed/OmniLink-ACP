@@ -42,6 +42,8 @@ LOGIN_SECONDS = 600
 TIMEOUT = httpx.Timeout(30, read=330)
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 ERROR = -32000
+# How a gateway that is stopping answers the calls it cuts off. It says nothing of what they did.
+CUT_OFF = {"code": -32000, "message": "Connection closed"}
 
 
 class BridgeError(Exception):
@@ -306,6 +308,8 @@ class Bridge:
                     return None
                 async for answer in messages(response):
                     final = answer.get("id") == wanted and "method" not in answer
+                    if final and answer.get("error") == CUT_OFF:
+                        raise OutcomeUnknown("OmniLink stopped before the call ended")
                     if final and message["method"] == "initialize" and "result" in answer:
                         self.opened = response.headers.get("mcp-session-id"), answer["result"].get("protocolVersion")
                         if session is None:                     # the client's own; reopen() waits

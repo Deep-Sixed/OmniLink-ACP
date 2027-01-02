@@ -21,12 +21,14 @@ from omnilink.core.store import Store, StoreError
 from omnilink.mcp_backend import MCPAdapter, ServerConfigError, descriptor, parse_server, shows_error_text
 from omnilink.upstream import UpstreamError
 
+from conftest import UPSTREAM_PYTHON
+
 MOCK = str(Path(__file__).with_name('mock_upstream.py'))
 ALICE, BOB = new_token(), new_token()
 
 
 def config(allow_alice=('mcp:mock/echo',), allow_bob=(), **server_extra):
-    server = {'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}
+    server = {'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': UPSTREAM_PYTHON, 'args': [MOCK]}
     server.update(server_extra)
     return {'servers': [server],
             'clients': [{'id': 'alice', 'token_sha256': hash_token(ALICE), 'allow': list(allow_alice)},
@@ -65,7 +67,7 @@ def test_servers_are_stored_as_destination_credential_reference_and_flags():
                                                {'allow_private': ['127.0.0.1/32']})
     assert credential_ref == canonical_json({'env': 'DOCS_TOKEN'})          # a reference, never a value
     _, destination, credential_ref, flags = parse_server(
-        {'namespace': 'local', 'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK], 'env': {'B': '2', 'A': '1'}})
+        {'namespace': 'local', 'transport': 'stdio', 'sandbox': False, 'command': UPSTREAM_PYTHON, 'args': [MOCK], 'env': {'B': '2', 'A': '1'}})
     assert destination['env'] == {'A': '1', 'B': '2'} and credential_ref is None and flags == {}
 
 
@@ -148,7 +150,7 @@ async def test_tool_errors_keep_their_status_and_pass_on_their_text(world):
         ('mcp', 'tool_error', "Error calling tool 'fail': mock failure")
 
 
-STDIO = {'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}
+STDIO = {'transport': 'stdio', 'sandbox': False, 'command': UPSTREAM_PYTHON, 'args': [MOCK]}
 HTTP = {'transport': 'http', 'url': 'https://x.example/mcp'}
 
 
@@ -192,7 +194,7 @@ async def test_a_tool_errors_text_is_its_text_blocks_bounded_by_the_core(world, 
         [],
     ])
 
-    async def answer(self, name, arguments, report=None):
+    async def answer(self, name, arguments, report=None, input_schema=None):
         return CallToolResult(content=next(answers), isError=True)
 
     monkeypatch.setattr(type(target_transport), 'invoke', answer)
@@ -518,10 +520,10 @@ async def test_a_failed_cancellation_notice_is_unconfirmed(world, monkeypatch, t
     from omnilink.transports import ClientAdapter
     await sync(world.reg, config(allow_alice=('mcp:mock/echo', 'mcp:mock/wait')), world.adapter)
 
-    async def failing(self, client, request_id, name):
+    async def failing(self, client, name):
         return 'failed'
 
-    monkeypatch.setattr(ClientAdapter, '_send_cancellation', failing)
+    monkeypatch.setattr(ClientAdapter, '_after_cancellation', failing)
     result, _ = await cut_off_while_running(world, tmp_path)
     assert result.status == Status.UNCERTAIN and 'cancellation unconfirmed' in result.reason
 

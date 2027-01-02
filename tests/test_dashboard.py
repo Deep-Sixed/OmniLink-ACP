@@ -28,12 +28,12 @@ from omnilink.front import build_front
 from omnilink.management import API_CSP, DASHBOARD_CSP, Management, bind, serve as serve_management
 from omnilink.runtime import Runtime
 
-from conftest import client, free_port, serve
+from conftest import client, free_port, serve, UPSTREAM_PYTHON
 from test_front import FAST, MOCK, Setup, until
 
 DASHBOARD_DIR = Path(__file__).parent.parent / 'src' / 'omnilink' / 'dashboard'
 XSS = str(Path(__file__).with_name('xss_upstream.py'))
-STDIO = {'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': sys.executable, 'args': [MOCK]}
+STDIO = {'namespace': 'mock', 'transport': 'stdio', 'sandbox': False, 'command': UPSTREAM_PYTHON, 'args': [MOCK]}
 
 
 def _auth(token):

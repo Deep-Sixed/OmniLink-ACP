@@ -25,8 +25,7 @@ import json
 from typing import Any
 
 from fastmcp.exceptions import ToolError
-from fastmcp.tools import Tool
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import Tool, ToolResult
 from mcp.types import TextContent
 from pydantic import PrivateAttr
 

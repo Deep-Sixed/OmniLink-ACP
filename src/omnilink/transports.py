@@ -1,5 +1,6 @@
 """Typed SDK boundary. Sessions are scoped to each operation."""
 import asyncio
+import collections
 import contextlib
 import contextvars
 import functools
@@ -10,15 +11,22 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import anyio
-import httpx
+import httpx2
 import mcp.client.stdio as _mcp_stdio
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
-from mcp.types import CallToolResult, Tool, ClientNotification, CancelledNotification, CancelledNotificationParams
+from mcp import ConnectionClosedError, MCPError, RequestTimeoutError
+from mcp.client import MCPMessage, SendNext
+from mcp.shared.inbound import find_invalid_x_mcp_header, x_mcp_header_map
+from mcp.types import (CallToolResult, DiscoverRequest, DiscoverResult, ListToolsRequest, ListToolsResult,
+                       PaginatedRequestParams, Tool, ToolAnnotations)
+from mcp.types.version import MODERN_PROTOCOL_VERSIONS
+from pydantic import ConfigDict, Field
 
+from .pinned_mcp import PinnedMCPTransport, ResponseTooLarge
 from .stdio_sandbox import StdioSandbox, command as sandbox_command
 from .tls import UpstreamTLS
-from .upstream import (Credential, PinnedTransport, UpstreamError, check_destination, check_stdio,  # noqa: F401
+from .upstream import (Credential, UpstreamError, check_destination, check_stdio,  # noqa: F401
                        check_url_syntax, checked_addresses)
 
 _log = logging.getLogger(__name__)
@@ -50,9 +58,153 @@ def _stateless(client: Client) -> bool:
     return isinstance(transport, StreamableHttpTransport) and not transport.get_session_id()
 
 
+def _sessionless(client: Client) -> bool:
+    """Whether the connection speaks a version without sessions (2026-07-28 on)."""
+    return client.protocol_version in MODERN_PROTOCOL_VERSIONS
+
+
+# -- the protocol version, per upstream --------------------------------------------------------------------
+#
+# OmniLink's client speaks both generations of MCP, whatever its own caller speaks. A
+# connection first asks ``server/discover`` (2026-07-28) and falls back to ``initialize``.
+# Every call has a connection of its own, so an upstream known to need ``initialize`` is
+# not asked again at each one: the question costs a round trip, and some servers answer it
+# by opening a session that nobody ends. Discovery always asks, so an upgraded upstream is
+# noticed at its next refresh, and so does the connection after one that failed to open.
+_HANDSHAKE_REMEMBERED = 1024
+_handshake: collections.OrderedDict[tuple, None] = collections.OrderedDict()
+
+
+def _remember_handshake(key: tuple | None, needed: bool) -> None:
+    if key is None:
+        return
+    _handshake.pop(key, None)
+    if needed:
+        _handshake[key] = None
+        while len(_handshake) > _HANDSHAKE_REMEMBERED:
+            _handshake.popitem(last=False)
+
+
+def _dropped(exc: BaseException | None) -> bool:
+    """Whether the upstream ended the connection, rather than refusing it or timing out."""
+    while exc is not None:
+        if isinstance(exc, (ConnectionClosedError, httpx2.RemoteProtocolError, httpx2.ReadError)):
+            return not isinstance(exc, ResponseTooLarge)
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _refused(exc: BaseException | None) -> bool:
+    """Whether the upstream answered with a protocol error."""
+    while exc is not None:
+        if isinstance(exc, MCPError):
+            return not isinstance(exc, (ConnectionClosedError, RequestTimeoutError))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+# -- tools as the upstream sent them -----------------------------------------------------------------------
+
+_SENT = "omnilink.sentSchemas"
+
+
+class WireAnnotations(ToolAnnotations):
+    """A tool's annotations with every key the upstream sent. The SDK's own model drops
+    the keys it does not know, but all of them are part of the capability's revision:
+    dropping one would change the revision and suspend the grants made for it."""
+    model_config = ConfigDict(extra="allow")
+
+
+class UpstreamTool(Tool):
+    annotations: WireAnnotations | None = None
+    # The schemas as sent, where _accept_untyped_schemas changed them.
+    sent_schemas: dict[str, dict] = Field(default_factory=dict, alias=_SENT)
+
+
+async def _accept_untyped_schemas(message: MCPMessage, call_next: SendNext):
+    """Client middleware. Up to 2025-11-25 many servers leave ``"type": "object"`` out of
+    a tool's schema, ``{}`` for no arguments above all. The SDK would refuse their whole
+    tool list for it, so it is shown the type, and the schema as sent is kept beside it
+    for the capability and its revision."""
+    result = await call_next(message)
+    if message.method != "tools/list" or not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+        return result
+    lenient = message.context.protocol_version not in MODERN_PROTOCOL_VERSIONS
+    tools = []
+    for tool in result["tools"]:
+        if isinstance(tool, dict):
+            sent = {} if not lenient else {key: tool[key] for key in ("inputSchema", "outputSchema")
+                    if isinstance(tool.get(key), dict) and tool[key].get("type") != "object"}
+            tool = {**tool, **{key: {**schema, "type": "object"} for key, schema in sent.items()}, _SENT: sent}
+        tools.append(tool)
+    return {**result, "tools": tools}
+
+
+class _Lenient:
+    """Adds that middleware to a FastMCP transport's sessions."""
+
+    def connect_session(self, **kwargs: Any):
+        return super().connect_session(middleware=[_accept_untyped_schemas], **kwargs)
+
+
+class _HTTPTransport(_Lenient, StreamableHttpTransport):
+    lost_notices: list      # cancellation notices the upstream did not take (PinnedMCPTransport)
+
+
+class _StdioTransport(_Lenient, StdioTransport):
+    pass
+
+
+class _ToolPage(ListToolsResult):
+    tools: list[UpstreamTool]
+
+
+MAX_TOOL_PAGES = 250
+
+
+async def _all_tools(client: Client) -> list[Tool]:
+    """Every page of the upstream's ``tools/list``. From 2026-07-28 a client must leave out
+    a tool whose ``x-mcp-header`` declarations are invalid."""
+    tools: list[Tool] = []
+    cursor, seen = None, set()
+    for _ in range(MAX_TOOL_PAGES):
+        page = await client.session.send_request(
+            ListToolsRequest(params=PaginatedRequestParams(cursor=cursor) if cursor is not None else None), _ToolPage)
+        tools += page.tools
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+        if cursor in seen:
+            raise UpstreamError("the upstream's tool list repeats a page")
+        seen.add(cursor)
+    else:
+        raise UpstreamError("the upstream's tool list has too many pages")
+    if not _sessionless(client):
+        return tools
+    kept = []
+    for tool in tools:
+        problem = find_invalid_x_mcp_header(tool.input_schema)
+        if problem is None:
+            kept.append(tool)
+        else:
+            _log.warning("Leaving out upstream tool %r: invalid x-mcp-header", tool.name)
+    return kept
+
+
 class Transport(Protocol):
     async def discover(self) -> list[Tool]: ...
     async def invoke(self, name: str, arguments: dict[str, Any]) -> CallToolResult: ...
+
+
+async def _list_until(client: Client, name: str) -> None:
+    """List the upstream's tools on this connection up to the page that has ``name``."""
+    cursor = None
+    for _ in range(MAX_TOOL_PAGES):
+        page = await client.session.list_tools(
+            params=PaginatedRequestParams(cursor=cursor) if cursor is not None else None)
+        cursor = page.next_cursor
+        if cursor is None or any(tool.name == name for tool in page.tools):
+            return
 
 
 class ClientAdapter:
@@ -65,27 +217,27 @@ class ClientAdapter:
     def client(self) -> Client:
         raise NotImplementedError
 
+    def handshake_key(self) -> tuple | None:
+        """What identifies the upstream in ``_handshake``; None to ask every time."""
+        return None
+
     async def preflight(self) -> None:
         """Checks that must pass before each connection; none by default."""
 
-    def _bounded_client(self) -> Client:
+    def _bounded_client(self, legacy: bool) -> Client:
         client = self.client()
+        if legacy:
+            client.mode = "legacy"
         # FastMCP's disconnect waits up to this long, then cancels the session task
         # and waits again inside a shield that our deadline cannot interrupt. Half
         # the bound for each keeps the close within cleanup_timeout.
         client._disconnect_timeout = self.cleanup_timeout / 2
         return client
 
-    @contextlib.asynccontextmanager
-    async def _session(self, name: str, state: dict[str, str]):
-        """One managed upstream session for discovery or invocation.
-
-        The bounded client, STDIO child recording, bounded close and reaping apply
-        whether the session fails to start, is cancelled, raises or succeeds.
-        state["outcome"] is read at close time for diagnostics only.
-        """
+    async def _open(self, name: str, legacy: bool) -> tuple[Client, list]:
+        """A connected client, and the STDIO children it started; reaped if it fails."""
         processes: list = []
-        client = self._bounded_client()
+        client = self._bounded_client(legacy)
         token = _spawned.set(processes)
         try:
             try:
@@ -95,6 +247,33 @@ class ClientAdapter:
         except BaseException:
             await self._reap(processes, name)
             raise
+        return client, processes
+
+    @contextlib.asynccontextmanager
+    async def _session(self, name: str, state: dict[str, str], ask: bool = False):
+        """One managed upstream session for discovery or invocation.
+
+        The bounded client, STDIO child recording, bounded close and reaping apply
+        whether the session fails to start, is cancelled, raises or succeeds.
+        state["outcome"] is read at close time for diagnostics only.
+        """
+        key = self.handshake_key()
+        legacy = not ask and key in _handshake
+        try:
+            try:
+                client, processes = await self._open(name, legacy)
+            except Exception as exc:
+                # No tool was requested yet, so opening once more is safe. Some servers
+                # end the connection at a request they do not know, such as the question;
+                # and one remembered for initialize may have been replaced since by one
+                # that refuses it.
+                if not (_refused(exc) if legacy else _dropped(exc)):
+                    raise
+                client, processes = await self._open(name, not legacy)
+        except Exception:
+            _remember_handshake(key, False)
+            raise
+        _remember_handshake(key, not _sessionless(client))
         task = asyncio.current_task()
         try:
             yield client
@@ -112,14 +291,15 @@ class ClientAdapter:
     async def discover(self) -> list[Tool]:
         await self.preflight()
         state = {"outcome": "failed"}
-        async with self._session("<discovery>", state) as client:
-            tools = await client.list_tools()
+        async with self._session("<discovery>", state, ask=True) as client:
+            tools = await _all_tools(client)
             state["outcome"] = "completed"
             return tools
 
-    async def invoke(self, name: str, arguments: dict[str, Any],
-                     report: dict[str, str] | None = None) -> CallToolResult:
-        """Call one tool. ``report``, if given, records how far the call got:
+    async def invoke(self, name: str, arguments: dict[str, Any], report: dict[str, str] | None = None,
+                     input_schema: dict | None = None) -> CallToolResult:
+        """Call one tool. ``input_schema`` is the tool's, if known. ``report``, if given,
+        records how far the call got:
         ``stage`` is ``preflight``, ``session`` (the session was being opened; the
         tool was not requested) or ``dispatched`` (the tool request was sent), and
         after a cancellation ``cancel`` is ``sent``, ``failed`` or ``unconfirmed``."""
@@ -129,9 +309,10 @@ class ClientAdapter:
         state = {"outcome": "failed"}
         report["stage"] = "session"
         async with self._session(name, state) as client:
-            # Each invocation owns this session. The pinned SDK does not propagate
-            # task cancellation, so retain its next request ID for the notification.
-            request_id = client.session._request_id
+            if _sessionless(client) and input_schema is not None and x_mcp_header_map(input_schema):
+                # This tool wants some arguments repeated as headers (2026-07-28). The SDK
+                # does so for a tool it has listed on this connection.
+                await _list_until(client, name)
             report["stage"] = "dispatched"
             try:
                 result = await client.call_tool_mcp(name, arguments)
@@ -139,30 +320,46 @@ class ClientAdapter:
                 return result
             except asyncio.CancelledError:
                 state["outcome"] = "cancelled"
-                report["cancel"] = await self._send_cancellation(client, request_id, name)
+                report["cancel"] = await self._after_cancellation(client, name)
                 raise
 
-    async def _send_cancellation(self, client: Client, request_id: Any, name: str) -> str:
-        # Shielded so the notice is sent despite cancellation, but bounded so an
-        # unresponsive upstream cannot hold the caller indefinitely. Failures are
-        # logged and never replace the caller's cancellation.
+    async def _after_cancellation(self, client: Client, name: str) -> str:
+        """What is known of the cancellation of ``name``, once its call was abandoned.
+
+        The SDK itself tells the upstream when a call is abandoned, before the
+        cancellation gets here: with ``notifications/cancelled`` or, over HTTP from
+        2026-07-28, by closing the call's response stream."""
+        sessionless = _sessionless(client)
+        if sessionless and isinstance(client.transport, StreamableHttpTransport):
+            # Closing a stream has no answer, and every request stands alone, so
+            # nothing shows that the upstream noticed.
+            _log.warning("Cancellation of %r unconfirmed: over HTTP, MCP %s has no acknowledgement",
+                         name, client.protocol_version)
+            return "unconfirmed"
+        # Shielded so it runs despite cancellation, but bounded so an unresponsive
+        # upstream cannot hold the caller indefinitely. Failures are logged and never
+        # replace the caller's cancellation.
         with anyio.move_on_after(self.cleanup_timeout, shield=True) as notice:
             try:
-                await client.session.send_notification(ClientNotification(
-                    CancelledNotification(params=CancelledNotificationParams(requestId=request_id))))
-                # send_notification only queues the message; streamable HTTP posts
-                # it from a background writer that closing the session cancels.
-                # The writer finishes a notification POST before taking the next
-                # message, and the pinned Python SDK server handles a session's
-                # messages in order, so for that stateful pairing a ping reply
-                # means the cancellation was processed. Ping is not an MCP
-                # cancellation acknowledgement: other servers, or stateless HTTP
-                # where each request has its own transport, may not give this
-                # ordering (Phase 5 interoperability validation).
-                await client.session.send_ping()
+                # The notice is only queued; streamable HTTP posts it from a background
+                # writer that closing the session cancels. The writer finishes a
+                # notification POST before taking the next message, and the Python SDK
+                # server handles a session's messages in order, so for that stateful
+                # pairing a ping reply means the cancellation was processed. Ping is not
+                # an MCP cancellation acknowledgement: other servers, or stateless HTTP
+                # where each request has its own transport, may not give this ordering
+                # (Phase 5 interoperability validation).
+                if sessionless:       # over stdio: still one ordered channel, without a ping
+                    await client.session.send_request(DiscoverRequest(), DiscoverResult)
+                else:
+                    await client.session.send_ping()
             except Exception as exc:
                 _log.warning("Cancellation notice for %r failed: %s", name, type(exc).__name__)
                 return "failed"
+        lost = getattr(getattr(client, "transport", None), "lost_notices", None)
+        if lost:
+            _log.warning("Cancellation notice for %r failed: %s", name, lost[0])
+            return "failed"
         # cancel_called, not cancelled_caught: SDK code below us may suppress the
         # CancelledError our deadline delivers, which leaves cancelled_caught False.
         if notice.cancel_called:
@@ -237,28 +434,29 @@ class ClientAdapter:
                          "session close; %s; reaped (exit %s)", name, action, process.returncode)
 
 
-def _pinned_client(host: str, port: int, address, ssl_context=None, **kwargs: Any) -> httpx.AsyncClient:
+def _pinned_client(host: str, port: int, address, ssl_context=None, lost_notices: list | None = None,
+                   **kwargs: Any) -> httpx2.AsyncClient:
     """``_no_redirect_client`` over a transport pinned to the checked address, with
     the upstream's TLS policy (5c-2)."""
-    kwargs["transport"] = PinnedTransport(host, port, address, MAX_SESSION_BYTES, connections=4, keepalive=4,
-                                          ssl_context=ssl_context)
+    kwargs["transport"] = PinnedMCPTransport(host, port, address, MAX_SESSION_BYTES, connections=4, keepalive=4,
+                                             ssl_context=ssl_context, lost_notices=lost_notices)
     return _no_redirect_client(**kwargs)
 
 
-def _no_redirect_client(**kwargs: Any) -> httpx.AsyncClient:
+def _no_redirect_client(**kwargs: Any) -> httpx2.AsyncClient:
     # FastMCP always asks for follow_redirects=True. The pinned MCP SDK already
     # follows only same-origin redirects for its own requests (stream_within_origin),
     # so this is defence in depth: any request outside that helper also refuses a
     # redirect, which could otherwise carry this upstream's credential to a
     # destination that was never checked.
     kwargs["follow_redirects"] = False
-    # httpx trusts the environment by default: HTTP(S)_PROXY / ALL_PROXY would route
+    # httpx2 trusts the environment by default: HTTP(S)_PROXY / ALL_PROXY would route
     # the connection through a proxy the destination check never saw, and ~/.netrc
     # could add credentials. Neither is implicit here. This also ignores
     # SSL_CERT_FILE / SSL_CERT_DIR, so a private CA needs explicit configuration.
     kwargs["trust_env"] = False
-    kwargs.setdefault("timeout", httpx.Timeout(30.0, read=300.0))
-    return httpx.AsyncClient(**kwargs)
+    kwargs.setdefault("timeout", httpx2.Timeout(30.0, read=300.0))
+    return httpx2.AsyncClient(**kwargs)
 
 
 # The address the current task's preflight checked (5c-1): one discovery or call
@@ -307,12 +505,16 @@ class HTTPAdapter(ClientAdapter):
         else:
             headers = self.credential.headers() if self.credential else {}
         context = self.tls.context() if scheme == "https" else None     # raises before any connection
-        factory = functools.partial(_pinned_client, host.lower(), port, address, context)
-        transport = StreamableHttpTransport(self.url, headers=headers, httpx_client_factory=factory)
-        # Off by default in the pinned FastMCP; pinned off here so the caller's
-        # Authorization header can never reach an upstream.
-        transport.forward_incoming_headers = False
+        lost: list = []
+        factory = functools.partial(_pinned_client, host.lower(), port, address, context, lost)
+        # The caller's own headers, its Authorization above all, never reach an upstream:
+        # FastMCP forwards them only for a client given that transport option.
+        transport = _HTTPTransport(self.url, headers=headers, httpx_client_factory=factory)
+        transport.lost_notices = lost
         return Client(transport)
+
+    def handshake_key(self) -> tuple:
+        return "http", self.url
 
 
 @dataclass(frozen=True)
@@ -347,4 +549,7 @@ class StdioAdapter(ClientAdapter):
             command, args = self.command, list(self.args)
         else:
             command, args = sandbox_command(self.sandbox, self.command, list(self.args), self.cwd)  # raises first
-        return Client(StdioTransport(command, args, env=env, cwd=self.cwd, keep_alive=False))
+        return Client(_StdioTransport(command, args, env=env, cwd=self.cwd, keep_alive=False))
+
+    def handshake_key(self) -> tuple:
+        return "stdio", self.command, self.args, self.cwd

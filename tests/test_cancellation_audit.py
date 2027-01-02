@@ -13,16 +13,15 @@ import threading
 import time
 
 import anyio
+import httpx
 import pytest
-from mcp import McpError
-from mcp.types import CancelledNotification, CancelledNotificationParams, ClientNotification
 
 from omnilink.core.adapter import CancelResult, Event, EventKind, Limits
 from omnilink.core.dispatch import Denied
 from omnilink.core.hooks import HookVerdict, Stage
 from omnilink.front import build_front
 
-from conftest import client, free_port, serve
+from conftest import CLIENT_VERSION, RawMCP, free_port, serve
 from core_fixtures import World
 from test_front import Setup, until
 
@@ -228,29 +227,34 @@ async def test_stopping_does_not_wait_forever(tmp_path):
         assert len(outcomes(w.reg.audit)) == 1
 
 
-async def waiting_call(tmp_path, url, setup):
+async def waiting_call(tmp_path, url, setup, http, version=CLIENT_VERSION):
+    """A call in progress, over plain HTTP: its request ID is 7."""
     marker = tmp_path / 'call'
-    c = client(url, setup.alice)
-    await c.__aenter__()
-    request_id = c.session._request_id
-    task = asyncio.create_task(c.call_tool('mock__wait', {'marker': str(marker)}))
+    raw = RawMCP(url, setup.alice, version)
+    if not raw.modern:
+        await raw.open(http)
+    task = asyncio.create_task(raw.post(http, 'tools/call', {'name': 'mock__wait',
+                                                             'arguments': {'marker': str(marker)}}, 7))
     await until(marker.with_suffix('.started').exists)
-    return c, request_id, task, marker
+    return raw, task, marker
 
 
-async def test_an_mcp_client_cancelling_over_http_is_recorded(tmp_path):
+@pytest.mark.parametrize('version', ['2025-11-25', '2026-07-28'])
+async def test_an_mcp_client_cancelling_over_http_is_recorded(tmp_path, version):
     setup = Setup(tmp_path)
     setup.write(setup.config(allow_alice=('mcp:mock/wait',)))
-    async with setup.runtime(cleanup_timeout=2.0) as runtime, serve(build_front(runtime)) as url:
-        c, request_id, task, marker = await waiting_call(tmp_path, url, setup)
-        await c.session.send_notification(ClientNotification(
-            CancelledNotification(params=CancelledNotificationParams(requestId=request_id))))
-        with pytest.raises(McpError, match='Request cancelled'):
-            await asyncio.wait_for(task, 10)
+    async with setup.runtime(cleanup_timeout=2.0) as runtime, serve(build_front(runtime)) as url, \
+            httpx.AsyncClient(timeout=30) as http:
+        raw, task, marker = await waiting_call(tmp_path, url, setup, http, version)
+        if raw.modern:
+            task.cancel()                      # closing the response stream is the cancellation
+        else:
+            await raw.post(http, 'notifications/cancelled', {'requestId': 7})
+            answer = raw.answer(await asyncio.wait_for(task, 10))
+            assert answer['error']['message'] == 'Request cancelled'
         await until(lambda: outcomes(runtime.registry.audit))
         assert outcomes(runtime.registry.audit) == [('uncertain', 'caller cancelled; cancellation sent')]
         assert marker.with_suffix('.cancelled').exists() and not marker.with_suffix('.completed').exists()
-        await c.__aexit__(None, None, None)
 
 
 async def test_a_gateway_told_to_stop_records_the_calls_in_flight(tmp_path):
@@ -269,13 +273,12 @@ async def test_a_gateway_told_to_stop_records_the_calls_in_flight(tmp_path):
                     (await asyncio.open_connection('127.0.0.1', port))[1].close()
                     break
                 await asyncio.sleep(0.1)
-        c, _, task, _ = await waiting_call(tmp_path, f'http://127.0.0.1:{port}/mcp', setup)
-        process.terminate()
-        await asyncio.wait_for(process.wait(), 20)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await c.__aexit__(None, None, None)
+        async with httpx.AsyncClient(timeout=30) as http:
+            _, task, _ = await waiting_call(tmp_path, f'http://127.0.0.1:{port}/mcp', setup, http)
+            process.terminate()
+            await asyncio.wait_for(process.wait(), 20)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     finally:
         if process.returncode is None:
             process.kill()

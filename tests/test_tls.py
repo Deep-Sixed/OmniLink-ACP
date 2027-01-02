@@ -13,6 +13,7 @@ import types
 
 import grpc
 import httpx
+import httpx2
 import pytest
 import uvicorn
 from fastmcp import Client
@@ -180,7 +181,7 @@ async def test_every_http_listener_serves_tls_1_3_only(tmp_path):
             # MCP over TLS, with a client token, end to end.
             transport = StreamableHttpTransport(
                 f'https://127.0.0.1:{data_port}/mcp', auth=setup.alice,
-                httpx_client_factory=lambda **kw: httpx.AsyncClient(**{**kw, 'verify': _client_context(ca)}))
+                httpx_client_factory=lambda **kw: httpx2.AsyncClient(**{**kw, 'verify': _client_context(ca)}))
             async with Client(transport) as mcp:
                 assert await mcp.list_tools() is not None
             for port in (data_port, admin_port, oauth_port):
