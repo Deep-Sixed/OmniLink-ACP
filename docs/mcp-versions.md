@@ -85,7 +85,7 @@ Each of these is a milestone of its own. None is part of the support described a
    `search` calling profile.
 2. **Code Mode.** A model writes code that calls several tools. It needs a sandbox with no
    network and no credentials, and every call it makes must pass the same grants,
-   approvals and audit as a direct one.
+   approvals and audit as a direct one. See the [design](code-mode.md).
 3. **Skills over MCP.** Skills served by upstreams are instructions from a third party. They
    need review, pinned content and grants of their own.
 4. **Step-up authorization.** Asking for more scope or a fresh sign-in at the call that needs
