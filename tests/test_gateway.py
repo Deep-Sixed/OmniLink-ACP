@@ -464,6 +464,51 @@ async def test_cancellation_during_startup_reaps_child(operation, tmp_path):
             os.kill(pid, 9)
 
 
+LOOP_ENDS_DURING_CLOSE = """
+import asyncio, sys
+from omnilink.transports import StdioAdapter
+
+closing = asyncio.Event()
+
+class Stubborn(StdioAdapter):
+    cleanup_timeout = 5.0
+    async def _close(self, *args):
+        closing.set()
+        await super()._close(*args)
+
+async def main():
+    global call
+    adapter = Stubborn(sys.executable, (sys.argv[1],), sandbox=None)
+    call = asyncio.create_task(adapter.invoke('hang_on_exit', {'marker': sys.argv[2]}))
+    close = asyncio.create_task(closing.wait())
+    await asyncio.wait({call, close}, return_when=asyncio.FIRST_COMPLETED)
+    assert not call.done(), 'the call ended before its close: ' + repr(call)
+    await asyncio.sleep(float(sys.argv[3]))
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='process-group kill is POSIX')
+@pytest.mark.parametrize('into_the_close', [.3, 1.5])
+async def test_an_event_loop_that_ends_during_a_close_reaps_the_child_and_stops(into_the_close, tmp_path):
+    # asyncio.run ends by cancelling every task once, the SDK's own included. That cuts
+    # the SDK's shutdown of the child short, and its reader then waits, shielded, for the
+    # end of the child's output: for ever, unless the child is killed. In a process of its
+    # own, so that the failure is a timeout here and not a suite that hangs.
+    marker = tmp_path / 'pid'
+    gateway = subprocess.Popen([sys.executable, '-c', LOOP_ENDS_DURING_CLOSE, STUBBORN, str(marker),
+                                str(into_the_close)], stderr=subprocess.DEVNULL)
+    try:
+        assert await asyncio.to_thread(gateway.wait, 40) == 0
+        await wait_dead(int(marker.read_text()), 3)
+    finally:
+        gateway.kill()
+        gateway.wait()
+        if marker.exists() and pid_alive(int(marker.read_text())):
+            os.kill(int(marker.read_text()), 9)
+
+
 class FakeProcess:
     def __init__(self, wait_error=None):
         self.pid, self.returncode, self.wait_error = 2 ** 22 + 12345, None, wait_error

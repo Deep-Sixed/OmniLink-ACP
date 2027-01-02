@@ -279,8 +279,13 @@ class ClientAdapter:
             yield client
         finally:
             cancellations = task.cancelling()
-            await self._close(client, name, state["outcome"])
-            await self._reap(processes, name)
+            try:
+                await self._close(client, name, state["outcome"])
+            finally:
+                # Also when a further cancellation ends the close, as when the event loop
+                # ends. The SDK's own shutdown is then cut short too, and waits for the end
+                # of the child's output: for ever, if nothing kills the child.
+                await self._reap(processes, name)
             # FastMCP's disconnect suppresses a CancelledError that arrives while it
             # waits for its session task. The caller's cancellation must not be lost: a
             # task cancelled only once (a watcher, by Runtime.stop) would run on. AnyIO
