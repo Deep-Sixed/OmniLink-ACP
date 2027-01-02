@@ -152,11 +152,34 @@ What failed before that:
     sandboxed work was running on the machine. That this was the cause is likely, but was not seen. The gate then ran
     with no other agent at work, and mcpfs exited in time. The checks did not change.
 
+#### On `main`, after the merge
+
+Pull request 54 then changed how OmniLink records a call that is given up while it is authorized, and `main` had Vault
+changes that the runs above did not include. On 2027-01-02 the gates ran again at `a4c24d4`, on the same machine, with
+the same versions and the same builds of mcpfs:
+
+- **G2 to G10** passed: 89, 58, 48, 39, 49, 80, 55, 53 and 28 checks, 499 in all, and every self-test. G7 ran after G8,
+  then G9 and G10, set up as above. G10 again used Codex CLI 0.179.0 and Claude Code 2.1.348.
+- **G8** and its self-test passed once more at `5a48eac`, with 55 checks, because pull request 52 added a field to the
+  audit log. The other gates did not run at that commit.
+
+Two gates failed once. Each was run again in full, with the same code and checks:
+
+- **G3:** two calls of one second reached the limit of five seconds, one in unmodified mcpfs and one in the patched one
+  without the setting. The machine was busy, and a start condition of the run had been loosened. The code of `c2c6eeb`,
+  tried beside it, missed the same limit in one of three runs, and `a4c24d4` in none. The gate passed once other
+  programs were closed and the start condition was back.
+- **G10:** neither mcpfs exited within 10 seconds of its unmount. Ubuntu's service `wsl-pro`, which has a mount
+  namespace of its own, had started one second before. In a trial, three mounts that were up when it started were still
+  in its mount table after they were unmounted, and their mcpfs still ran 60 seconds later. Without such a start, mcpfs
+  exited in 0.4 seconds. The gate then ran between two starts of the service, as G2 to G8 do.
+
 ## What the results do not cover
 
 - **On MCP SDK 2, no gate has used a public address, a tunnel or HTTPS.** Check that when it is deployed.
 - **Unmounting does not always end mcpfs at once.** A sandbox of another program that started in the meantime can keep
-  it running until that sandbox ends.
+  it running until that sandbox ends. On Ubuntu in WSL, the service `wsl-pro` does this too: see the limits in
+  [README.md](README.md).
 - **An ordinary WSL set-up has not passed G7.** See the limits in [README.md](README.md).
 - **A gateway killed with SIGKILL records nothing more.** Calls under way then keep their authorization
   in the audit log and have no result: their outcome is unknown.
