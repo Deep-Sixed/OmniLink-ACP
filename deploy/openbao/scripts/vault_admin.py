@@ -110,8 +110,23 @@ def manager_policy(projects: list[str]) -> str:
     return text
 
 
-RUNTIME_POLICY = ('# omnilink-runtime: the gateway reads its own upstream credentials, nothing else\n'
-                  'path "omnilink/data/*" {\n  capabilities = ["read"]\n}\n')
+def login_lookup(mount: str, role: str) -> str:
+    """The one right a role has over its own logins: ask when the one it holds expires
+    (the caller must send that secret_id). Never to issue, list or destroy one."""
+    return f'path "auth/{mount}/role/{role}/secret-id/lookup" {{\n  capabilities = ["update"]\n}}\n'
+
+
+RUNTIME_POLICY = ('# omnilink-runtime: the gateway reads its own upstream credentials, and when its own\n'
+                  '# login expires, nothing else\n'
+                  'path "omnilink/data/*" {\n  capabilities = ["read"]\n}\n'
+                  + login_lookup('approle-omnilink', 'omnilink'))
+
+
+def login_policy(kind: str, ident: str) -> str:
+    """login-<kind>-<id>: a principal's own policy, for its own role only."""
+    return (f'# login-{kind}-{ident}: when its own login expires, nothing else (vault_admin.py add-principal)\n'
+            + login_lookup(f'approle-{kind}', ident))
+
 
 SNAPSHOT_POLICY = ('# snapshot: the backup job takes Raft snapshots, and reads whether a share rotation\n'
                    '# is in progress (so it never labels a snapshot with the wrong generation)\n'
@@ -127,27 +142,167 @@ MONITOR_POLICY = ('# monitor: read-only checks for the local monitor (membership
                   'path "sys/auth" {\n  capabilities = ["read"]\n}\n')
 
 # Global wildcard paths: forbidden in every policy except the administrator's.
-_GLOBAL = re.compile(r'^(\*|\+|[^/]+/\*|[^/]+/\+.*|(secret|human|omnilink)/(data|metadata|delete|destroy|undelete)/[*+].*'
+_GLOBAL = re.compile(r'^([^/]*\*|\+|\+/.*|[^/]+/\*|[^/]+/\+.*|(secret|human|omnilink)/(data|metadata|delete|destroy|undelete)/[*+].*'
                      r'|sys/.*\*|auth/.*\*|identity/[^g].*\*)$')
 _ALLOWED_GLOBS = {'identity/group/name/g-*', 'identity/entity/name/principal-*', 'identity/group/name/*',
-                  'identity/entity/id/*', 'sys/policies/acl/*', 'auth/approle-agents/role/*',
-                  'auth/approle-services/role/*', 'omnilink/data/*', 'human/data/*', 'human/delete/*',
+                  'identity/entity/id/*', 'sys/policies/acl/*', 'omnilink/data/*', 'human/data/*', 'human/delete/*',
                   'human/metadata/*'}
+
+
+# HashiCorp Vault ships this policy, and it cannot be deleted. Its own template is allowed;
+# the rest of it is checked as any policy, because it can be edited.
+_BUILT_IN = {'default-ceiling': {'agent-registry/registration/entity-id/{{identity.entity.id}}'}}
+
+
+class _Unreadable(ValueError):
+    """A policy text that the check cannot account for in full."""
+
+
+_TOKEN = re.compile(r'(?P<skip>[ \t\r\n]+|(?:#|//)[^\n]*|/\*.*?\*/)|"(?P<string>[^"\\\n]*)"'
+                    r'|(?P<word>[A-Za-z0-9_][A-Za-z0-9_.-]*)|(?P<mark>[{}\[\]=,])', re.S)
+# Capabilities that change nothing. Any other counts as a write.
+_HARMLESS = {'deny', 'read', 'list', 'scan'}
+
+
+def _tokens(text: str) -> list[tuple[str, str]]:
+    found, at = [], 0
+    while at < len(text):
+        m = _TOKEN.match(text, at)
+        # An escape or a template expression in a string can hide where it ends or what it says.
+        if m is None or '${' in (m['string'] or ''):
+            line = text.count('\n', 0, at) + 1
+            raise _Unreadable(f'line {line} is not in the plain form this check reads')
+        if m.lastgroup != 'skip':
+            found.append((m.lastgroup, m[m.lastgroup]))
+        at = m.end()
+    return found
+
+
+def _once(pairs: list) -> dict:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise _Unreadable('a key is there twice')
+    return found
+
+
+def _rules(text: str) -> list[tuple[str, set[str] | None]]:
+    """Every path in a policy and its capabilities, None where those are not plain. The
+    backends read policies with a grammar, in HCL or JSON, with comments, escapes and more
+    than one way to write a rule. This reads the plain forms of both exactly, and raises
+    _Unreadable for all else, so that nothing in a policy goes unseen."""
+    if text.lstrip()[:1] == '{':
+        try:
+            policy = json.loads(text, object_pairs_hook=_once)
+        except (ValueError, RecursionError) as exc:
+            raise _Unreadable(str(exc) if isinstance(exc, _Unreadable) else 'not plain JSON') from None
+        paths = policy.get('path', {})
+        if policy.keys() - {'name', 'path'} or not isinstance(paths, dict) \
+                or not all(isinstance(body, dict) for body in paths.values()):
+            raise _Unreadable('not {"path": {PATH: {...}}}')
+        plain = lambda c: set(c) if isinstance(c, list) and all(isinstance(x, str) for x in c) else None
+        return [(path, None if 'policy' in body else plain(body.get('capabilities'))) for path, body in paths.items()]
+    rules, tokens = [], _tokens(text)
+    while tokens:
+        kinds, values = zip(*tokens[:3])
+        if kinds == ('word', 'mark', 'string') and values[:2] == ('name', '='):
+            del tokens[:3]
+            continue
+        if kinds != (kinds[0], 'string', 'mark') or kinds[0] == 'mark' or values[0] != 'path' or values[2] != '{':
+            raise _Unreadable(f'"{values[0]}" is not the start of a plain path rule')
+        depth = end = 0
+        for end, (kind, value) in enumerate(tokens[2:], 2):
+            depth += {'{': 1, '[': 1, '}': -1, ']': -1}.get(value, 0) if kind == 'mark' else 0
+            if depth == 0:
+                break
+        if depth:
+            raise _Unreadable(f'the rule for "{values[1]}" does not end')
+        rules.append((values[1], _capabilities(tokens[3:end])))
+        del tokens[:end + 1]
+    return rules
+
+
+def _capabilities(body: list[tuple[str, str]]) -> set[str] | None:
+    """The capabilities in a rule, if it has one plain list of them and nothing else that
+    could give any (``policy`` is an older way to)."""
+    values = [value for _, value in body]
+    if values.count('capabilities') != 1 or 'policy' in values:
+        return None
+    start = values.index('capabilities')
+    if values[start + 1:start + 3] != ['=', '['] or ']' not in values[start + 3:]:
+        return None
+    listed = body[start + 3:values.index(']', start + 3)]
+    return {value for kind, value in listed if kind == 'string'} \
+        if all(kind == 'string' or value == ',' for kind, value in listed) else None
+
+
+def _covers(path: str, *target: str) -> bool:
+    """Whether a policy path can match a request path under ``target``, whose last segment is
+    a prefix. As the backends match: ``*`` at the end stands for anything, ``+`` for one
+    segment. Any other use of them is taken to match too. A template is taken to stand for
+    anything, to the end: its value is not in the policy, and may have slashes in it."""
+    path, template, _ = path.partition('{{')
+    path += '*' if template else ''
+    wild = path.endswith('*')
+    segments = (path[:-1] if wild else path).split('/')
+    for i, wanted in enumerate(target):
+        if i == len(segments):
+            return False
+        segment, last = segments[i], i == len(segments) - 1
+        if '+' in segment or '*' in segment:
+            if last and wild:
+                return True
+            continue
+        if last and wild and wanted.startswith(segment):
+            return True
+        if not (segment.startswith(wanted) if i == len(target) - 1 else segment == wanted):
+            return False
+    return True
 
 
 def lint(name: str, text: str) -> list[str]:
     """Problems in a policy: a global wildcard path, or a project path outside a
-    project prefix. The administrator's own policy (`admin`) is exempt."""
+    project prefix. The administrator's own policy (`admin`) is exempt. `default` is the
+    product's, with wildcards of its own, but every login has it: only what reaches stored
+    logins is a problem there. A policy that cannot be read in full is a problem itself."""
     if name == 'admin':
         return []
+    try:
+        rules = _rules(text)
+    except _Unreadable as exc:
+        return [f'{name}: cannot be checked ({exc}); what it allows is not known']
     problems = []
-    for path in re.findall(r'path\s+"([^"]+)"', text):
-        # The principal-only template (5c.0) is read as the segment it resolves to; any
-        # other template is not allowed.
-        path = re.sub(r'\{\{identity\.entity\.aliases\.auth_approle_[0-9a-f]{8}\.custom_metadata\.'
-                      r'omnilink_(data|metadata|delete)\}\}', r'\1', path)
-        if '{{' in path:
+    for path, capabilities in rules:
+        path = path.removeprefix('/')       # as the backends do
+        if path in _BUILT_IN.get(name, ()):
+            continue
+        written = path
+        # The principal-only template (5c.0) is read as the segment it resolves to, in the one
+        # place where it belongs; any other template is not allowed.
+        path = re.sub(r'^secret/\{\{identity\.entity\.aliases\.auth_approle_[0-9a-f]{8}\.custom_metadata\.'
+                      r'omnilink_(data|metadata|delete)\}\}/', r'secret/\1/', path)
+        if '{{' in path and name != 'default':
             problems.append(f'{name}: "{path}" uses a template other than the principal marker')
+            continue
+        # Stored logins: a policy may look up its own role's, and nothing else of any AppRole
+        # mount. The monitor runs this on the policies in place, so one that was widened to
+        # issue, revoke or read logins is reported, not only refused here.
+        own = {'omnilink-runtime': 'auth/approle-omnilink/role/omnilink/secret-id/lookup'}.get(name)
+        if m := re.fullmatch(r'login-(agents|services)-([a-z0-9-]+)', name):
+            own = f'auth/approle-{m.group(1)}/role/{m.group(2)}/secret-id/lookup'
+        if written == own and capabilities == {'update'}:
+            continue
+        if _covers(written, 'auth', 'approle'):
+            problems.append(f'{name}: "{path}" reaches AppRole logins or roles beyond looking up its own')
+            continue
+        # Who can write policies can give itself the same.
+        if (capabilities is None or not capabilities <= _HARMLESS) \
+                and (_covers(written, 'sys', 'policies', 'acl') or _covers(written, 'sys', 'policy')):
+            problems.append(f'{name}: "{path}" can change policies')
+            continue
+        if name == 'default':
+            continue
+        if name.startswith('login-'):
+            problems.append(f'{name}: "{path}" is not the lookup of its own login')
             continue
         if path in _ALLOWED_GLOBS:
             continue
@@ -286,8 +441,9 @@ def add_principal(c: Client, kind: str, ident: str) -> None:
         raise SystemExit('usage: add-principal agents|services ID (lower-case letters, digits, hyphens)')
     mount = f'approle-{kind}'
     accessor = ensure_auth(c, mount, 'approle')
+    put_policy(c, f'login-{kind}-{ident}', login_policy(kind, ident))
     c.ok('POST', f'auth/{mount}/role/{ident}', {
-        'token_policies': ['default'], 'token_ttl': '15m', 'token_max_ttl': '1h',
+        'token_policies': ['default', f'login-{kind}-{ident}'], 'token_ttl': '15m', 'token_max_ttl': '1h',
         'secret_id_ttl': SECRET_ID_TTL, 'secret_id_num_uses': 0, 'token_type': 'service'}, f'role {ident}')
     role_id = _data(c.ok('GET', f'auth/{mount}/role/{ident}/role-id'))['role_id']
     entity_name = f'principal-{ident}'
@@ -310,7 +466,8 @@ def add_principal(c: Client, kind: str, ident: str) -> None:
                                                                 'mount_accessor': accessor,
                                                                 'custom_metadata': markers}, 'alias marker')
     print(f'principal {ident} ({kind}): role on {mount}/, entity {entity_name} ({entity})')
-    print('  token_policies = [default]: projects are granted only through g-* group membership,')
+    print(f'  token_policies = [default, login-{kind}-{ident}]: the second only shows it when its own login')
+    print('  expires; projects are granted only through g-* group membership,')
     print('  and only to this marked principal alias (a non-principal in a g-* group gets nothing)')
     print('  secret_id: issued in phase 5 for the OmniLink gateway; not created here')
     check_lifetime(c, mount, ident)

@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -118,20 +119,22 @@ def full(c: va.Client) -> None:
     try:
         auths = va._data(m.ok('GET', 'sys/auth'))
         principal_accessors = {auths[k]['accessor'] for k in ('approle-agents/', 'approle-services/') if k in auths}
-        names = va._data(m.ok('LIST', 'identity/group/name')).get('keys', [])
+        # 404: no group exists yet, before the first add-project. The policies are checked all the same.
+        groups = m.call('LIST', 'identity/group/name')[0] != 404
+        names = va._data(m.ok('LIST', 'identity/group/name')).get('keys', []) if groups else []
         policies = va._data(m.ok('LIST', 'sys/policies/acl')).get('keys', [])
         expected = {}
         if os.environ.get('EXPECTED_MEMBERS'):
             expected = json.load(open(os.environ['EXPECTED_MEMBERS']))
         for g in (n for n in names if n.startswith('g-')):
-            body = va._data(m.ok('GET', f'identity/group/name/{g}'))
+            body = va._data(m.ok('GET', f'identity/group/name/{urllib.parse.quote(g)}'))
             pol = body.get('policies') or []
             base = g[2:]
             if pol != [f'p-{base}'] or f'p-{base}' not in policies:
                 problem(f'group {g}: unexpected policies {pol} (not created by the administrator?)')
             members = []
             for eid in body.get('member_entity_ids') or []:
-                ent = va._data(m.ok('GET', f'identity/entity/id/{eid}'))
+                ent = va._data(m.ok('GET', f'identity/entity/id/{urllib.parse.quote(eid)}'))
                 name = ent.get('name', '')
                 aliases = {a.get('mount_accessor') for a in ent.get('aliases') or []}
                 if not name.startswith('principal-') or not aliases & principal_accessors:
@@ -143,9 +146,15 @@ def full(c: va.Client) -> None:
             if expected and sorted(members) != sorted(expected.get(g, [])):
                 problem(f'group {g} members {sorted(members)} differ from the expected {sorted(expected.get(g, []))}')
         for n in policies:
-            if n in ('root', 'default', 'admin'):
+            if n in ('root', 'admin'):
                 continue
-            problems.extend(va.lint(n, va._data(m.ok('GET', f'sys/policies/acl/{n}')).get('policy', '')))
+            # A name may hold any character. One policy that cannot be read does not hide the rest.
+            status, body = m.call('GET', f'sys/policies/acl/{urllib.parse.quote(n)}')
+            text = va._data(body).get('policy') if status == 200 else None
+            if not isinstance(text, str) or va._data(body).get('name') != n:
+                problem(f'policy {n!r}: could not be read (HTTP {status})')
+                continue
+            problems.extend(va.lint(n, text))
     except SystemExit as exc:
         problem(f'full check error: {exc}')
     finally:

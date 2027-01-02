@@ -343,3 +343,105 @@ async def test_membership_is_read_and_synced_from_the_access_page(backend, tmp_p
         members = s.api('GET', 'identity/group/name/g-qg-ro')['data'].get('member_entity_ids') or []
         assert entity in members
         assert not [m for m in c.messages if 'pageerror' in m]
+
+
+@browser_test
+async def test_the_health_page_and_strip_show_when_stored_logins_expire(backend, tmp_path):  # noqa: F811
+    from omnilink.vault_expiry import DAY, shared
+    async with console(tmp_path, backend.config(backend.owner)) as c:
+        logins, clock = shared(c.runtime), [0.0]
+        logins._wall = lambda: clock[0]
+        await c.sign_in(c.setup.tokens['admin'])
+        await c.go('vault-health')
+        row = '#vault-logins [data-login="gateway"]'
+        assert 'Unknown' in await c.page.inner_text(row) and 'Not checked yet' in await c.page.inner_text(row)
+        assert await c.page.locator('#health-vault-logins').count() == 0        # nothing needs attention
+        await logins.check()
+        expires = logins._found[None].expires
+        # The page and the strip mark a login alike, also exactly on a step.
+        for left, text, warning, strip, mark in (
+                (20.5, '20 days left', 'null', None, 'held'), (14, '14 days left', '14', '14 days left', 'needs'),
+                (7, '7 days left', '7', '7 days left', 'needs'), (6.5, '6 days left', '7', '6 days left', 'needs'),
+                (3.5, '3 days left', '7', '3 days left', 'needs'), (3, '3 days left', '3', '3 days left', 'stale'),
+                (2.5, '2 days left', '3', '2 days left', 'stale'), (1, '1 day left', '1', '1 day left', 'stale'),
+                (0.5, 'less than a day left', '1', 'less than a day left', 'stale'),
+                (-1, 'Expired', '0', 'Expired', 'stale')):
+            clock[0] = expires - left * DAY
+            await c.page.reload()
+            await c.sign_in(c.setup.tokens['admin'])
+            await c.go('vault-health')
+            shown = await c.page.inner_text(row)
+            assert text in shown and logins.view()[0]['expires_at'][:10] in shown
+            assert await c.page.get_attribute(row, 'data-warning') == warning
+            assert await c.page.locator(f'{row} .g-{mark}').count() == 1
+            if strip is None:
+                assert await c.page.locator('#health-vault-logins').count() == 0
+            else:
+                assert await c.page.text_content('#health-vault-logins .value') == strip
+                assert await c.page.locator(f'#health-vault-logins .g-{mark}').count() == 1
+        assert not [m for m in c.messages if 'pageerror' in m]
+
+
+@browser_test
+async def test_the_health_page_and_strip_go_by_the_backends_time_or_say_unknown(backend, tmp_path, monkeypatch):  # noqa: F811
+    """No clock is put in: the gateway's own path. The page, the strip and the warnings go by
+    one time, the backend's, and say Unknown without it."""
+    from email.utils import formatdate, parsedate_to_datetime
+
+    from omnilink import vault_expiry
+    from omnilink.vault_expiry import DAY, KIND, shared
+    fault, real = [None], vault.VaultClient._request
+
+    async def answers(self, method, path, **kwargs):
+        response = await real(self, method, path, **kwargs)
+        if path.endswith('/login') or path.endswith('/secret-id/lookup'):
+            if fault[0] == 'missing':
+                del response.headers['date']
+            elif fault[0] is not None:                              # the backend's clock, so far ahead
+                when = parsedate_to_datetime(response.headers['date']).timestamp()
+                response.headers['date'] = formatdate(when + fault[0], usegmt=True)
+        return response
+    later, steady = [0.0], vault_expiry._steady
+    monkeypatch.setattr(vault.VaultClient, '_request', answers)
+    monkeypatch.setattr(vault_expiry, '_steady', lambda: steady() + later[0])
+    async with console(tmp_path, backend.config(backend.owner)) as c:
+        logins = shared(c.runtime)
+        row = '#vault-logins [data-login="gateway"]'
+        warned = lambda: c.runtime.store.query('SELECT id FROM audit_events WHERE kind = ?', (KIND,))
+
+        async def shown(text, state, warning, strip, mark):
+            await c.page.reload()
+            await c.sign_in(c.setup.tokens['admin'])
+            await c.go('vault-health')
+            page, view = await c.page.inner_text(row), logins.view()[0]
+            assert text in page and state in page, page
+            assert view['expires_at'] is not None and view['expires_at'][:10] in page
+            assert await c.page.get_attribute(row, 'data-warning') == warning
+            assert await c.page.locator(f'{row} .g-{mark}').count() == 1
+            if strip is None:
+                assert await c.page.locator('#health-vault-logins').count() == 0
+            else:
+                assert await c.page.text_content('#health-vault-logins .value') == strip
+                assert await c.page.locator(f'#health-vault-logins .g-{mark}').count() == 1
+        unread = 'time could not be read'
+        fault[0] = 'missing'                                        # no time, from the first check on
+        assert await logins.check() is False
+        await shown('Unknown', unread, 'null', None, 'off')
+        assert 'days left' not in await c.page.inner_text(row) and len(warned()) == 0
+        fault[0] = 20 * DAY                                         # its clock 20 days ahead: 11 days left by it
+        assert await logins.check() is True
+        await shown('11 days left', 'Checked', '14', '11 days left', 'needs')
+        assert len(warned()) == 1
+        fault[0] = 'missing'                                        # the last reading, run on
+        assert await logins.check() is False
+        await shown('11 days left', unread, '14', '11 days left', 'needs')
+        assert 'not known' not in await c.page.inner_text(row)      # it shows the days: it does not deny them
+        later[0] = DAY + 60                                         # too old to run on
+        await shown('Unknown', unread, 'null', None, 'off')
+        assert await logins.check() is False
+        await shown('Unknown', unread, 'null', None, 'off')
+        fault[0] = None                                             # the backend's own answers
+        assert await logins.check() is True
+        await shown('31 days left', 'Checked', 'null', None, 'held')
+        assert len(warned()) == 1
+        assert not [m for m in c.messages if 'pageerror' in m]

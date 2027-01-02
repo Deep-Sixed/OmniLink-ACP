@@ -690,7 +690,8 @@
       stripItem('health-policy', 'Policy revision', String(h.policy_revision)),
       stripItem('health-stale', 'Stale namespaces', h.stale_namespaces.length ? h.stale_namespaces.join(', ') : 'None',
                 h.stale_namespaces.length ? 'stale' : null),
-      vaultStripItem(ctx.session.vaultStatus), killSwitchItem(ctx.session.vaultStatus));
+      vaultStripItem(ctx.session.vaultStatus), vaultLoginsItem(ctx.session.vaultStatus),
+      killSwitchItem(ctx.session.vaultStatus));
     banner.hidden = h.ready;
     if (!h.ready) {
       banner.append(el('div', {class: 'text', id: 'diagnosis'},
@@ -718,6 +719,23 @@
   function vaultStripItem(status) {
     const [label, state] = status && VAULT_STATE[status.state] ? VAULT_STATE[status.state] : ['Unknown', 'off'];
     return stripItem('health-vault', 'Vault', label, state);
+  }
+
+  // The stored vault logins: shown once one needs attention.
+  function vaultLoginsItem(status) {
+    const l = status && status.logins;
+    if (!l || !(l.warnings || l.refused)) return null;
+    const label = l.expired ? 'Expired' : l.refused ? 'Refused' : daysLeft(l.soonest_days);
+    return stripItem('health-vault-logins', 'Vault logins', label, loginMark(l.step, l.refused > 0));
+  }
+
+  // How a login is marked, by the warning step it has reached: the same here and on the Health page.
+  function loginMark(step, refused) {
+    return refused || (step !== null && step <= 3) ? 'stale' : step === null ? 'held' : 'needs';
+  }
+
+  function daysLeft(days) {
+    return days < 1 ? 'less than a day left' : `${days} day${days === 1 ? '' : 's'} left`;
   }
 
   // The kill switch (5c.4): engaged stops every principal's secret operations.
@@ -2534,11 +2552,38 @@
       el('div', {class: 'backdrop', onclick: (ev) => { if (ev.target === ev.currentTarget) closeDialog(); }}, card));
   }
 
+  // Why a login's expiry is not known, or what its last check met.
+  const LOGIN_STATE = {ok: 'Checked', no_expiry: 'Checked', pending: 'Not checked yet',
+                       no_permission: 'Not permitted to look it up: run vault_admin.py again (configure-phase2, add-principal)',
+                       refused: 'The backend refuses this login: expired or revoked', sealed: 'The backend is sealed',
+                       unavailable: 'The backend did not answer', unreadable: 'The login files cannot be read',
+                       suspended: 'Suspended: not checked',
+                       no_time: 'The backend\'s time could not be read'};
+
+  function loginsPanel(logins) {
+    return panel('Stored logins', el('div', {class: 'muted', text: 'When the logins OmniLink signs in to the backend with ' +
+      'expire, checked every hour. Replace each before then: its vault access stops when it expires. Warnings are also ' +
+      'in the gateway\'s log and the audit log.'}),
+      el('div', {id: 'vault-logins'}, table(['Login', 'Kind', 'Expires', 'Left', 'Last check'], logins.map((l) => {
+        // The days left are the gateway's, by the backend's time: without that time they are unknown, not guessed here.
+        const left = l.state === 'no_expiry' ? 'Does not expire' : l.days_left === null ? 'Unknown'
+          : l.warning === 0 ? 'Expired' : daysLeft(l.days_left);
+        const mark = l.days_left === null && l.state !== 'no_expiry' && l.state !== 'refused' ? 'off'
+          : loginMark(l.warning, l.state === 'refused');
+        return el('tr', {'data-login': l.principal === null ? 'gateway' : `principal:${l.principal}`, 'data-warning': String(l.warning)},
+          el('td', {class: 'strong', text: l.principal === null ? 'The gateway' : l.principal}), el('td', {text: l.kind}),
+          el('td', {class: 'mono', text: l.expires_at === null ? '—' : `${l.expires_at.slice(0, 16).replace('T', ' ')} UTC`}), stateCell(mark, left),
+          el('td', {text: (LOGIN_STATE[l.state] || 'Unknown') + (l.checked_at === null ? '' : ` · ${timeOf(l.checked_at)}`)}));
+      }), 'No login is stored.')));
+  }
+
   VIEW_BUILDERS['vault-health'] = async (ctx, content) => {
-    content.append(lede('The backend host\'s local monitor (monitor.py): its last result, as it wrote it. The monitor also ' +
+    content.append(lede('When the stored logins expire, and the last result of the backend host\'s local monitor (monitor.py), as it wrote it. The monitor also ' +
       'pushes a heartbeat to the external alerting service; this page is a view, not the alarm.'));
     if (adminOnly(ctx, content, 'vault-health')) return;
-    const [h] = await load(ctx, '/vault/health');
+    const [h, stored] = await load(ctx, '/vault/health', '/vault/logins');
+    if (stored === null) content.append(unavailable('the stored logins'));
+    else if (stored.configured) content.append(loginsPanel(stored.logins));
     if (h === null) {
       content.append(unavailable('the monitor status'));
       return;

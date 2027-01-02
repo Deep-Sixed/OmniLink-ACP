@@ -156,7 +156,11 @@ def test_the_monitors_status_file_is_what_the_health_page_reads(tmp_path, monkey
     monitor.notes[:] = ['no snapshot yet (backups start in phase 3)']
     monitor.checks.update({'volumes': {'/srv/openbao/data': 41}, 'audit_writable': True,
                            'certificate_ok_30_days': True, 'snapshot_age_hours': 30.0})
-    monitor.write_status('full')
+    before = os.umask(0o022)                    # the mode below is what the monitor asks for, less the umask
+    try:
+        monitor.write_status('full')
+    finally:
+        os.umask(before)
     assert oct(path.stat().st_mode & 0o777) == '0o640'
     health = read_health(str(path))
     assert health['readable'] and not health['stale'] and health['mode'] == 'full' and health['ok'] is False

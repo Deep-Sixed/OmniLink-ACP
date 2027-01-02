@@ -260,7 +260,7 @@ $cli write -f -field=secret_id auth/approle-omnilink/role/omnilink/secret-id \
 cp "$VAULT_CACERT" /home/alice/omnilink/vault/ca.crt
 ```
 
-This login can read `omnilink/` and nothing else. **The `secret-id` expires after 32 days**;
+This login can read `omnilink/` and look up when it expires itself, nothing else. **The `secret-id` expires after 32 days**;
 [replace it](#replace-logins-before-they-expire) before then.
 
 ## 5. Connect the gateway
@@ -461,9 +461,60 @@ After `add-project`, add the project to `management.projects` and restart the ga
 
 The gateway's login and each agent's last 32 days (768 hours, both backends' default
 `max_lease_ttl`). This is separate from the tokens issued at each sign-in, which last minutes
-and renew by themselves. OmniLink does not warn you before a login expires, so set a
-reminder. To see when the
-gateway's login expires:
+and renew by themselves.
+
+OmniLink checks every hour when each login expires. The dashboard's Health page shows it, and
+with 14, 7, 3 and 1 day left a warning goes to the gateway's log, the audit log and the
+dashboard's status strip. Nothing is sent by email, so look at one of them.
+
+The days left are counted by the backend's clock, not by the clock of the machine OmniLink runs
+on: each check reads the backend's time from the answers that also give the expiry, and makes
+no other call for it. Setting OmniLink's clock forward or back therefore changes no warning.
+Between checks, and while the backend is sealed or does not answer, OmniLink runs that last
+reading on with a clock that cannot be set, for 24 hours at most. The Health page then still
+shows the days left, and says what the last check met.
+
+If the backend's time cannot be read, or the last reading is more than 24 hours old, the page
+shows the expiry date and Unknown for the time left. OmniLink then makes no warning, shows
+nothing in the strip for that login, writes one line to the gateway's log that says why in one
+word, and checks again every 5 minutes. A warning already made is still recorded in the audit
+log. A restarted gateway knows no time until the backend has answered once. The words in the
+log are `missing` (no `Date` on an answer), `malformed`, `repeated` (more than one),
+`intermediary` (the answer came through a proxy or from a cache), `inconsistent` (the sign-in
+and the lookup disagree) and `incompatible` (the time is before the login was made, or more
+than 5 minutes after it expired).
+
+What this cannot do:
+
+- A backend whose own clock is wrong is believed, because that clock is the one that ends the
+  login. If it runs ahead, warnings come early and the logins really do stop early. If it is
+  set back, a warning already made is neither repeated nor withdrawn. Keep the backend host's
+  clock synchronised.
+- The backend gives its time in whole seconds, so the time left is right to within a few
+  seconds.
+- Only a direct connection to the backend is supported, as this guide sets it up. Through a
+  proxy, a load balancer or a cache that says so in its answers (`Via` or `Age`), the time is not
+  trusted and the time left reads Unknown. One that does not say so cannot be told from the
+  backend: if it puts its own time on the answers, that time is believed, and a wrong clock there
+  makes warnings early or late.
+- A login that expires while the backend has been out of reach for more than 24 hours gets no
+  "expired" warning afterwards. The page shows that it is refused.
+- A warning can be given a second time: if the audit log refuses its record, the login is
+  replaced meanwhile, and the old one is then put back; or after a restart, if neither the audit
+  log nor the file beside the database can be written, or if OmniLink was killed between writing
+  the log line and that file. None is lost by that.
+- HashiCorp Vault may still accept a login for up to a minute after its expiry. OmniLink says
+  it has expired from the time of the expiry.
+
+Every dashboard role sees in the strip how many days are left, without a name; the Health
+page's list is for administrators. The Audit page, which every role can read, does name the
+client and the expiry in its warning events, as it names the client in other events.
+
+If the page says Unknown and that OmniLink may not look a login up, it was set up before this
+check existed. Run `vault_admin configure-phase2` again for the gateway's login, and
+`vault_admin add-principal` again for each agent's. Existing logins stay valid.
+
+To see when the gateway's login expires without the dashboard:
 
 ```sh
 $cli write auth/approle-omnilink/role/omnilink/secret-id/lookup \
@@ -515,6 +566,7 @@ rm -f ~/.vault-token
 | `sealed or unreachable`, exit code 78 from `omnilink vault` | As `sealed` or `unavailable`, or OmniLink itself is not reachable |
 | `unavailable` | The backend is down, the certificate does not match `server_name`, or a `secret-id` expired. After a failed login OmniLink waits 30 seconds, and up to 5 minutes, before it tries again. The gateway's log names the cause |
 | `vault credentials need the --vault file` | `omnilink` or `omnilink-admin` was run without `--vault` |
+| The Health page says Unknown for a login's time left, with its expiry date | The backend's time could not be read, or was last read more than 24 hours ago: see [Replace logins before they expire](#replace-logins-before-they-expire). The gateway's log says why |
 | `suspended` | The client is suspended or has no `vault-identity`, or everyone is suspended |
 | `not allowed` | No OmniLink grant covers the path, or the client is not in the project's backend group |
 | `approval required` | It waits for you: [step 9](#9-approve-operations) |
@@ -522,3 +574,7 @@ rm -f ~/.vault-token
 
 [`monitor.py`](../deploy/openbao/monitor/monitor.py) can check the backend on a schedule; its
 settings are at the top of the file. It expects the `/srv/openbao` layout used here.
+With `--full` it also reports every policy that reaches AppRole logins beyond a login's own
+lookup, that can change policies, or that it cannot read in full. It looks at the rights a
+policy gives directly. It does not see which policies a role or an identity has, or who can
+change that, and it does not check the policy named `admin`.
