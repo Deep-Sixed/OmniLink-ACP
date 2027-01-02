@@ -80,7 +80,10 @@ puts them back. Keep a backup where only the service user can read it. Vault log
 not copied; both commands say how many there are.
 
 See the [collaboration contracts](docs/agent-collaboration-contracts.md)
-for the versioned JSON schemas. This project is alpha software.
+for the versioned JSON schemas, [OAuth clients and redirect URIs](docs/oauth.md)
+for remote OAuth configuration, and the
+[dedicated connectors design and roadmap](docs/dedicated-connectors.md)
+for the planned connector framework and rollout milestones. This project is alpha software.
 
 OmniLink ACP was developed in a private repository before its public release in
 December 2026. This repository's history begins with that release.
