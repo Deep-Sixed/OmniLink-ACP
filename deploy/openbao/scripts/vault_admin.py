@@ -276,10 +276,10 @@ def lint(name: str, text: str) -> list[str]:
         if path in _BUILT_IN.get(name, ()):
             continue
         written = path
-        # The principal-only template (5c.0) is read as the segment it resolves to; any
-        # other template is not allowed.
-        path = re.sub(r'\{\{identity\.entity\.aliases\.auth_approle_[0-9a-f]{8}\.custom_metadata\.'
-                      r'omnilink_(data|metadata|delete)\}\}', r'\1', path)
+        # The principal-only template (5c.0) is read as the segment it resolves to, in the one
+        # place where it belongs; any other template is not allowed.
+        path = re.sub(r'^secret/\{\{identity\.entity\.aliases\.auth_approle_[0-9a-f]{8}\.custom_metadata\.'
+                      r'omnilink_(data|metadata|delete)\}\}/', r'secret/\1/', path)
         if '{{' in path and name != 'default':
             problems.append(f'{name}: "{path}" uses a template other than the principal marker')
             continue
@@ -289,7 +289,7 @@ def lint(name: str, text: str) -> list[str]:
         own = {'omnilink-runtime': 'auth/approle-omnilink/role/omnilink/secret-id/lookup'}.get(name)
         if m := re.fullmatch(r'login-(agents|services)-([a-z0-9-]+)', name):
             own = f'auth/approle-{m.group(1)}/role/{m.group(2)}/secret-id/lookup'
-        if path == own:
+        if written == own and capabilities == {'update'}:
             continue
         if _covers(written, 'auth', 'approle'):
             problems.append(f'{name}: "{path}" reaches AppRole logins or roles beyond looking up its own')

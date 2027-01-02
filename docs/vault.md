@@ -499,8 +499,10 @@ What this cannot do:
   makes warnings early or late.
 - A login that expires while the backend has been out of reach for more than 24 hours gets no
   "expired" warning afterwards. The page shows that it is refused.
-- A warning can be given a second time if the audit log refuses its record, the login is replaced
-  meanwhile, and the old one is then put back. None is lost by that.
+- A warning can be given a second time: if the audit log refuses its record, the login is
+  replaced meanwhile, and the old one is then put back; or after a restart, if neither the audit
+  log nor the file beside the database can be written, or if OmniLink was killed between writing
+  the log line and that file. None is lost by that.
 - HashiCorp Vault may still accept a login for up to a minute after its expiry. OmniLink says
   it has expired from the time of the expiry.
 
@@ -573,5 +575,6 @@ rm -f ~/.vault-token
 [`monitor.py`](../deploy/openbao/monitor/monitor.py) can check the backend on a schedule; its
 settings are at the top of the file. It expects the `/srv/openbao` layout used here.
 With `--full` it also reports every policy that reaches AppRole logins beyond a login's own
-lookup, that can change policies, or that it cannot read in full. It reads the policies, not
-which of them a role has, and it does not check the one named `admin`.
+lookup, that can change policies, or that it cannot read in full. It looks at the rights a
+policy gives directly. It does not see which policies a role or an identity has, or who can
+change that, and it does not check the policy named `admin`.
