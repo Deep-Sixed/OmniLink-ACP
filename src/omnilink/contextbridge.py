@@ -411,7 +411,7 @@ class ContextBridgeOAuth:
         hosted link ``client_uri``, OmniLink's public origin, the redirect URI's own."""
         payload = {"redirect_uris": [redirect_uri], "token_endpoint_auth_method": "none",
                    "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
-                   "client_name": name[:100], "scope": " ".join(scopes),
+                   "client_name": name[:120], "scope": " ".join(scopes),
                    "software_id": SOFTWARE_ID, "software_version": software_version()}
         if client_uri is not None:
             payload["client_uri"] = client_uri
@@ -875,6 +875,22 @@ class Contracts(Mapping):
         return 0
 
 
+def connection_name(store, upstream, principal_id: str) -> str:
+    """What ContextBridge calls this principal's connection. ContextBridge replaces a
+    connection when one of the same name is approved, so a second upstream on the same
+    ContextBridge (the same ``resource``) needs a name of its own: linking a principal
+    there must not end its access through the first. The first registered keeps the plain
+    name, which every delegation had before."""
+    first = None
+    for row in store.query("SELECT id, destination FROM upstreams WHERE state = 'active' ORDER BY created_at, rowid"):
+        destination = json.loads(row["destination"])
+        if is_contextbridge(destination) and destination.get("resource") == upstream.destination["resource"]:
+            first = row["id"]
+            break
+    name = f"OmniLink for {principal_id}"
+    return name if first in (None, upstream.id) else f"{name} ({upstream.namespace})"
+
+
 # -- linking (the offline administrator command) ------------------------------------------------------------------
 
 async def link(store, audit, upstream, principal_id: str, devices: list[str], scopes: list[str], *,
@@ -916,7 +932,7 @@ async def link(store, audit, upstream, principal_id: str, devices: list[str], sc
     serving = asyncio.ensure_future(server.serve(sockets=[sock]))
     try:
         redirect_uri = f"http://127.0.0.1:{port}/callback"
-        client_id = await oauth.register(redirect_uri, scopes, f"OmniLink for {principal_id}")
+        client_id = await oauth.register(redirect_uri, scopes, connection_name(store, upstream, principal_id))
         show(oauth.authorize_url(client_id, redirect_uri, state, challenge, scopes, devices=devices))
         code = await asyncio.wait_for(answer, timeout)
         tokens = await oauth.exchange(client_id, code, verifier, redirect_uri)
@@ -1128,7 +1144,7 @@ async def request_link(store, audit, upstream, principal_id: str, devices: list[
     running gateway to complete. Returns (the authorization URL, the request's state)."""
     oauth = _link_oauth(upstream, devices, scopes)
     redirect_uri = callback_uri(via)
-    client_id = await oauth.register(redirect_uri, scopes, f"OmniLink for {principal_id}",
+    client_id = await oauth.register(redirect_uri, scopes, connection_name(store, upstream, principal_id),
                                      client_uri=redirect_uri[:-len(CALLBACK_PATH)])
     state, (verifier, challenge) = secrets.token_urlsafe(32), pkce()
     superseded = LinkRequests(files or TokenFiles(store.path)).create(state, {
