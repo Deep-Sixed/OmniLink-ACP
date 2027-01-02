@@ -47,9 +47,9 @@ def configured(setup, bridge, catalogue_path, alice=(READ, LIST, WRITE), bob=(RE
 
 
 async def delegate(runtime, bridge, principal, *, devices=('local',), scopes=('computer:read',),
-                   approve_scopes=None, approve_devices=('local',)):
+                   approve_scopes=None, approve_devices=('local',), upstream='cb'):
     shown = asyncio.get_running_loop().create_future()
-    task = asyncio.ensure_future(link(runtime.store, runtime.registry.audit, runtime.registry.active_upstream('cb'),
+    task = asyncio.ensure_future(link(runtime.store, runtime.registry.audit, runtime.registry.active_upstream(upstream),
                                       principal, list(devices), list(scopes), show=shown.set_result, timeout=60))
     url = await asyncio.wait_for(shown, 30)
     await bridge.approve(url, scopes=approve_scopes or scopes, devices=approve_devices)
@@ -591,3 +591,35 @@ async def test_an_unknown_device_is_a_coded_error_and_nothing_is_sent(tmp_path, 
             assert _error(caught.value)['code'] == 'UPSTREAM_TOOL_ERROR'
     finally:
         await close()
+
+
+async def test_a_second_upstream_on_one_contextbridge_is_linked_and_revoked_on_its_own(tmp_path):
+    """ContextBridge replaces a connection when one of the same name is approved, so a
+    further upstream's connection has the namespace in its name. Two of the same name
+    would end the principal's access through the first."""
+    async with running(tmp_path / 'bridge') as bridge:
+        setup = Setup(tmp_path)
+        cfg = configured(setup, bridge, await catalogue(bridge, tmp_path / 'cb-tools.json'),
+                         alice=(READ, READ.replace('mcp:cb/', 'mcp:second/')))
+        cfg['contextbridge'].append({**cfg['contextbridge'][0], 'namespace': 'second'})
+        setup.write(cfg)
+        async with setup.runtime() as runtime, serve(build_front(runtime)) as url:
+            async def works(namespace):
+                async with client(url, setup.alice) as c:
+                    try:
+                        return bool(await c.call_tool(f'{namespace}__read_file', {'path': 'hello.txt'}))
+                    except ToolError:
+                        return False
+
+            first = await delegate(runtime, bridge, 'alice')
+            second = await delegate(runtime, bridge, 'alice', upstream='second')
+            assert await works('cb') and await works('second')
+            state = json.loads((bridge.secret_dir / 'oauth.json').read_text())
+            assert {c['client_name'] for c in state['clients'].values()} == {'OmniLink for alice',
+                                                                             'OmniLink for alice (second)'}
+            delegations = Delegations(runtime.store, runtime.registry.audit)
+            assert delegations.revoke(second, 'administrator')
+            assert await works('cb') and not await works('second')
+            await delegate(runtime, bridge, 'alice', upstream='second')
+            assert delegations.revoke(first, 'administrator')
+            assert not await works('cb') and await works('second')

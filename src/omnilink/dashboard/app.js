@@ -1920,7 +1920,8 @@
                                           'upstream stop at once.')) return;
         const data = await change(ctx, 'POST', `/delegations/${encodeURIComponent(d.id)}/revoke`, {});
         if (!data) return;
-        const where = `revoke the client "OmniLink for ${e.principal}" in the upstream's own dashboard too.`;
+        const where = `revoke the client "OmniLink for ${e.principal}" (with "(${up.namespace})" after it, if it ` +
+                      "has that) in the upstream's own dashboard too.";
         notify(data.upstream_revocation === 'not_sent'
           ? 'Revoked in OmniLink. The upstream changed since this was approved, so its token was not sent to the ' +
             `upstream as it is now: ${where}`
